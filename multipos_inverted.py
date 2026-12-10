@@ -17,6 +17,7 @@ from FLIMageAlignment import  align_two_flimfile
 from FLIMageFileReader2 import FileReader
 from controlflimage_threading import Control_flimage
 from multidim_tiff_viewer import read_xyz_single
+from run_script_snapshot import snapshot_main_script
 
 class Multiarea_from_lowmag():
     def __init__(self, lowmag_path,
@@ -301,7 +302,8 @@ class Multiarea_from_lowmag():
         Loading that file alone would acquire nFrames frames at every Z.
         Always override nFrames to n_frames_per_slice (default 1).
         """
-        self.files_folder(FLIMageCont)
+        # Keep a copy of the started script next to the FLIM files (once per folder and run).
+        snapshot_main_script(self.files_folder(FLIMageCont))
         low_counter = self.count_flimfiles(FLIMageCont)
         d = self.lowmag_iminfo.statedict
 
@@ -485,7 +487,8 @@ class Multiarea_from_lowmag():
             (dest_xyz_or_None, file_counter). Absolute motor XYZ when use_galvo
             is False; file_counter is the next FLIM index for this highmag id.
         """
-        self.files_folder(FLIMageCont)
+        # Keep a copy of the started script next to the FLIM files (once per folder and run).
+        snapshot_main_script(self.files_folder(FLIMageCont))
         if load_setting:
             cmd = "LoadSettingLite" if use_load_setting_lite else "LoadSetting"
             FLIMageCont.flim.sendCommand(f"{cmd}, {self.high_mag_setting_path}")
