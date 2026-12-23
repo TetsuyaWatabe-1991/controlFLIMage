@@ -35,10 +35,10 @@ sys.path.insert(0, str(_REPO_ROOT / "ForUse"))
 
 from flim_analysis_utils import process_flim_image  # noqa: E402
 
-_SCRIPT_DIR = Path(__file__).resolve().parent
-_OUTPUT_DIR = _SCRIPT_DIR / "output" / "20250606_cont_vs_grin1_titration"
-_DATA_DIR = Path(r"\\RY-LAB-WS04\ImagingData\Tetsuya\20250606")
+_DATA_DIR = Path(r"Z:\User-Personal\Tetsuya_Zdrive\Data\inverted_data\20250606")
 _CSV_PATH = _DATA_DIR / "plot" / "titration_result.csv"
+# Results stay next to the raw data, not in this repository.
+_OUTPUT_DIR = _DATA_DIR / "cont_vs_grin1_titration"
 
 CONTROL = "Control gRNA"
 GRIN1 = "Grin1 gRNA"

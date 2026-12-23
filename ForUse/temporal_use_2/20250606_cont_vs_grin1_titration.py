@@ -1,7 +1,7 @@
 """
 Summarize the 20250606 uncaging-power titration: control gRNA vs Grin1 gRNA.
 
-Source: \\\\RY-LAB-WS04\\ImagingData\\Tetsuya\\20250606\\plot\\titration_result.csv,
+Source: plot/titration_result.csv in the 20250606 raw-data folder (_DATA_DIR),
 written by AnalysisForFLIMage/uncaging_titration_gui_enhanced.py. One row per
 dendrite x uncaging power, with hand-drawn shaft and spine ROIs.
 F/F0 = sum(GCaMP in ROI, uncaging frame) / sum(GCaMP in ROI, pre frame).
@@ -23,9 +23,10 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-_SCRIPT_DIR = Path(__file__).resolve().parent
-_OUTPUT_DIR = _SCRIPT_DIR / "output" / "20250606_cont_vs_grin1_titration"
-_CSV_PATH = Path(r"\\RY-LAB-WS04\ImagingData\Tetsuya\20250606\plot\titration_result.csv")
+_DATA_DIR = Path(r"Z:\User-Personal\Tetsuya_Zdrive\Data\inverted_data\20250606")
+_CSV_PATH = _DATA_DIR / "plot" / "titration_result.csv"
+# Results stay next to the raw data, not in this repository.
+_OUTPUT_DIR = _DATA_DIR / "cont_vs_grin1_titration"
 
 CONTROL = "Control gRNA"
 GRIN1 = "Grin1 gRNA"
