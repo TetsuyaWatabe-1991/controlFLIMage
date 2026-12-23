@@ -57,6 +57,12 @@ gcamp_windows = {
     280: GCaMPWindow(baseline=(0, 16), response=(18, 20), time_zero=15),
 }
 
+# Reject sets whose uncaging grab delivered no pulse (uncaging FLIM header with Power,
+# nPulses, pulseWidth or trainRepeat at 0, or uncage_whileImage off). Same flag as R.
+# False: keep them (e.g. intended no-uncaging controls); sets rejected only for this
+# reason are un-rejected on the next run / viewer start. Other rejects are never touched.
+reject_sets_without_uncaging = True
+
 # Default False keeps the original (slower) path. True: skip repeated FLIM decode,
 # header-only shape peek, intensity cache, no PNG/small TIFF, lighter align.
 fast_mode = True
@@ -75,6 +81,8 @@ time_window_min = (-40, 60)
 #   "viewer": quantify every set with the pre-filled ROIs first, then open the set review
 #             viewer (Left/Right: move, E: edit ROIs in the ROI GUI -> this set is
 #             re-quantified, R: reject / un-reject, U: uncaging position).
+#             Click a pre/post tile to ignore that frame (click again to restore).
+#             The frame stays visible but is left out of the plot and the LTP CSV.
 #             Reject inside the edit window writes the samえe reject flag as R and
 #             refreshes the tiled set (it does not un-reject).
 #             Only the sets that need it are edited.
@@ -104,6 +112,7 @@ viewer_kwargs = dict(
     uncaging_roi_keyframe_count=uncaging_roi_keyframe_count,
     show_alignment_r=show_alignment_r,
     time_window_min=time_window_min,
+    reject_sets_without_uncaging=reject_sets_without_uncaging,
 )
 
 if start_with_viewer:
@@ -137,6 +146,7 @@ else:
         time_window_min=time_window_min,
         align_reference=align_reference,
         gcamp_windows=gcamp_windows,
+        reject_sets_without_uncaging=reject_sets_without_uncaging,
         skip_roi_gui=(roi_review == "viewer"),
         # predefined_df_path=r"G:\ImagingData\Tetsuya\20260610\auto3\combined_df_respan.pkl",
         # flim_path=r"G:\ImagingData\Tetsuya\20260610\auto3\pos3__highmag_1_002.flim",

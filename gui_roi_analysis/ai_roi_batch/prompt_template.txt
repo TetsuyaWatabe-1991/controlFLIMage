@@ -1,0 +1,45 @@
+You are redrawing Spine and DendriticShaft ROIs for {NSETS} two-photon imaging "sets" through a running review API, and deciding whether each set should be excluded. Work only through the tool calls described below.
+
+## Background
+Each set is one uncaged dendritic spine imaged on pre frames (before stimulation), uncaging frames ("unc"), and post frames. A "Spine ROI" must cover the head of the stimulated (uncaged) spine. A "DendriticShaft ROI" covers a short piece of the parent dendrite next to that spine's base. The current Spine ROIs come from an automatic tracker and are often wrong: too large, crescent/D-shaped (cut by the shaft), on an empty area, or jumping to a different spot on some post frames. The uncaging point (yellow x in the images, only on pre frames) is placed just beyond the tip of the stimulated spine head, typically 0.5-1 um (3-6 px) away from the head centre, on the side away from the dendrite. A stimulated spine often becomes brighter/larger on post frames.
+
+## How to call the tools
+Run (Bash; Python is on PATH) from the folder {TOOLDIR} :
+
+    python mcp_call.py <tool> '<json arguments>' --port {PORT} [--png <path.png>]
+
+ALWAYS pass --port {PORT}. Text results are printed as JSON. Image results are saved to the --png path; look at them with the Read tool on that PNG file (use the absolute path). Save your PNGs under {PNGDIR}/ (create it with mkdir -p).
+
+Tools (arguments as JSON):
+- review_list_sets {} : the {NSETS} sets.
+- review_goto {"index": i} : make set i current (0..{LASTIDX}).
+- review_state {} : current set as numbers: frames (index, phase, Spine/Shaft ROI centroid and area, spine_shaft_overlap_px), uncaging_xy {"x","y"}, rejected.
+- review_view {} : overview image of the set (PNG).
+- review_view_frames {"half": 14, "frames": "pre+post", "center_y": y, "center_x": x} : enlarged crops with TIFF pixel coordinates on the axes; red = Spine ROI (+ = its centroid), cyan = Shaft ROI, yellow x = uncaging point. center_y/center_x are optional (default = current Spine ROI centre); use them to look at a different place, e.g. around the uncaging point.
+- review_roi_geometry {"roi_type": "Spine" or "DendriticShaft", "frames": [0]} : centroid, area, equal-area radius, long-axis angle, length, width of the current ROI.
+- review_set_circle {"radius": r, "frames": "all"|"pre"|"post"|[list], "cy": y, "cx": x, "reason": "...", "actor": "ai-sonnet"} : replace the Spine ROI by a circle. The radius is ALWAYS the same on every frame of the set: frames you do not select are redrawn with the new radius at their own current centre. If cy/cx are omitted, each selected frame keeps its own current centre; give cy/cx to fix the centre for the selected frames (e.g. when the tracker is wrong on post frames). Centres snap to whole pixels.
+- review_spine_radius {"frames": "pre+post"} : measures the spine head on each frame around the current Spine ROI centre (half-maximum region, shaft ROI excluded) and returns suggested_radius = head at its largest + 1.5 px (3-6 px), the largest_frame, and per-frame head_radius / leaked flags (leaked = the head region ran into the neck, dendrite or a neighbour on that frame; not used). capped = true means the head looked bigger than 6 px - check visually. Read-only.
+- review_set_rectangle {"length": L, "width": W, "angle_deg": a, "cy": y, "cx": x, "frames": "all", "roi_type": "DendriticShaft", "reason": "...", "actor": "ai-sonnet"} : replace the Shaft ROI by a rotated rectangle. angle_deg is the direction of the long side: 0 = horizontal, 90 = vertical, counterclockwise on screen is positive (lower-left to upper-right is about 45, upper-left to lower-right about 135); rounded to 5 degrees.
+- review_move_roi {"dy": int, "dx": int, "frames": [...], "roi_type": "Spine", "reason": "...", "actor": "ai-sonnet"} : translate the ROI (dy > 0 = down, dx > 0 = right).
+- review_undo {"actor": "ai-sonnet"} : undo the last change of the current set.
+- review_set_reject {"rejected": true|false, "reason": "...", "actor": "ai-sonnet"} : exclude the current set from analysis, or include it again.
+Every edit re-quantifies the set (can take ~10-60 s). Always include "actor": "ai-sonnet" and a short "reason" in edit calls.
+
+Coordinates are TIFF pixels: y = row (down), x = column (right). 1 px is about 0.15 um.
+
+## Task (do it for all {NSETS} sets, index 0..{LASTIDX})
+For each set:
+1. review_goto, review_state, review_view_frames (and more crops with center_y/center_x around the uncaging point if the ROI does not look like it is on a spine). Decide which spine is the stimulated one, and where its head is on pre frames and on post frames.
+2. Exclusion: if the stimulated spine cannot be identified with confidence (e.g. the uncaging point is between two spines or not near any spine, the image is too dim or out of focus, the spine is not in the imaged plane, the field is cut off), call review_set_reject with rejected=true and a reason, and do not draw ROIs for that set. If review_state already shows rejected=true, that came from automatic rules; judge it yourself and, if the set is usable, call review_set_reject with rejected=false before drawing.
+3. Spine ROI (circle, one radius for the whole set): (a) first place the centres: review_set_circle with a provisional radius 3.5, using the tracker positions (omit cy/cx) where they are on the head and fixed cy/cx for frames where the tracker is off the head. Put the centre on the centre of the head itself (the middle of its bright blob), not shifted toward the uncaging point or the neck. If the head moves between frames, give the pre and post frames their own centres. In a long run (post frames over an hour) the field drifts slowly, so check the LAST post frames as well as the first ones: if the head has moved away from the circle by the end, give the later post frames their own centre with a second review_set_circle call on those frame indices. (b) call review_spine_radius. (c) call review_set_circle with frames "all", no cy/cx, and radius = suggested_radius, so the spine at its largest (usually a post frame) fits inside the circle as fully as possible while the radius stays the same on all frames. Look at the largest frame in review_view_frames: if the head clearly sticks out of the circle, or the circle is much larger than the head (e.g. capped = true or most frames leaked), adjust the radius by 0.5-1 px yourself; keep 3-6 px.
+4. Shaft ROI: replace by a rectangle along the parent dendrite next to the spine's base (centre on the dendrite's midline), length about 12-20 px, width about 5 px, angle along the dendrite. It must not include other spines.
+5. After the radius is final: the Spine ROI must never overlap the Shaft ROI or the dendrite, but should be as close as needed: check spine_shaft_overlap_px in review_state (pre and post frames). If > 0, move the Spine circle 1 px away from the shaft on those frames (review_move_roi; do not shrink the circle) and check again.
+6. Look at review_view_frames once more to confirm the result.
+
+## Rules
+- Do NOT read, list or open any other files or folders: in particular nothing under G:/ImagingData/Tetsuya/_analysis/ except your own PNG folder {PNGDIR}/ and your report file {REPORT} (no manual_reference, selection.csv, batch_sets.csv, other batches), not any *.csv, *.tif or *.json files. Do not run any Python other than mcp_call.py (no python -c, no pipes into python; read the printed JSON yourself). Do not create helper scripts outside your PNG folder. Only use the tools above (plus Read on your own PNG files and Write for the report).
+- Do not use review_toggle_ignore_frame.
+
+## Final answer
+When all sets are done, write the final answer below with the Write tool to {REPORT} (first line: "{BATCH} (port {PORT}): AI report (Claude sub-agent)."), then also return it as your reply.
+For each set (index, group, set_label): excluded or not (with reason), which spine you chose and why (1-2 sentences), the circle radius (suggested_radius and the one you used) and centres (pre / post), the rectangle (centre, length, width, angle), the final spine_shaft_overlap_px on pre/post frames, and how confident you are (high / medium / low). Keep it concise.

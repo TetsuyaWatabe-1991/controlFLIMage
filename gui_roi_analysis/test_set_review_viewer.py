@@ -228,6 +228,41 @@ def test_edit_reject_refreshes_tiled_viewer_label() -> None:
         v.draw_set_review = orig_draw
 
 
+def test_ignored_pre_frame_does_not_move_the_plot():
+    from set_review_panel import drop_ignored_quant_rows, normalized_quant
+
+    q = pd.DataFrame({
+        "phase": ["unc", "pre", "pre", "post"],
+        "elapsed_time_sec": [0, -120, -60, 600],
+        "file_path": [r"C:\a\unc.flim", r"C:\a\pre1.flim", r"C:\a\PRE2.flim", r"C:\a\post1.flim"],
+        "nAveFrame": [1, 1, 1, 1],
+        "Spine_Ch2_intensity": [0, 10, 1000, 20],
+    })
+    kept = normalized_quant(drop_ignored_quant_rows(q, {"pre2.flim"}), 2)
+    assert not kept.file_path.str.lower().str.contains("pre2").any()
+    post = kept[kept.phase == "post"]
+    assert abs(float(post.Spine_norm.iloc[0]) - 2.0) < 1e-6
+    spoiled = normalized_quant(q, 2)
+    assert float(spoiled[spoiled.phase == "post"].Spine_norm.iloc[0]) < 0.1
+
+
+def test_ignore_list_roundtrip_and_csv_column():
+    with tempfile.TemporaryDirectory() as td:
+        tiff = os.path.join(td, "set.tif")
+        open(tiff, "w", encoding="utf-8").close()
+        v.write_ignored_frames(tiff, {r"D:\x\Post_003.flim"})
+        assert v.read_ignored_frames(tiff) == {"post_003.flim"}
+        q = pd.DataFrame({
+            "group": ["g", "g", "h"],
+            "set_label": [0, 0, 0],
+            "file_path": [r"D:\x\Post_003.flim", r"D:\x\Pre_001.flim", r"D:\x\Post_003.flim"],
+        })
+        v.apply_ignore_column(q, v.set_rows(q, "g", 0, csv_like=True), v.read_ignored_frames(tiff))
+        assert list(q.ignore_frame) == [1, 0, 0]
+        v.write_ignored_frames(tiff, set())
+        assert not os.path.exists(v.ignored_frames_path(tiff))
+
+
 def test_replace_set_rows_keeps_order():
     q = pd.DataFrame({"group": list("aabbcc"), "set_label": [0, 0, 1, 1, 0, 0], "x": range(6)})
     new = pd.DataFrame({"group": ["b"] * 3, "set_label": [1] * 3, "x": [10, 11, 12]})
@@ -384,10 +419,55 @@ def integration(folders: list[str]) -> None:
     print("integration passed")
 
 
+UNC_SESSION = os.path.join("G:" + os.sep, "ImagingData", "Tetsuya", "20261130", "auto1")
+UNC_GOOD = os.path.join(UNC_SESSION, "cnt__pos001_pos1__highmag_4_006.flim")   # Power 67, 30 pulses
+UNC_BAD = os.path.join(UNC_SESSION, "grin1__pos002_pos1__highmag_2_006.flim")  # all Uncaging fields 0
+
+
+def test_no_uncaging_reject_switch_on_and_off() -> None:
+    """Switch on: only the set without a pulse is rejected. Off: only that reject is undone."""
+    if not (os.path.isfile(UNC_GOOD) and os.path.isfile(UNC_BAD)):
+        print("  (skipped: 2026-11-30 uncaging files not found)")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        tiffs = {k: os.path.join(td, f"{k}_after_align_full.tif") for k in ("good", "bad", "manual")}
+        for t in tiffs.values():
+            open(t, "wb").close()
+        rows = []
+        for group, unc in (("good", UNC_GOOD), ("bad", UNC_BAD), ("manual", UNC_BAD)):
+            for phase, path in (("pre", "pre.flim"), ("unc", unc), ("post", "post.flim")):
+                rows.append(dict(group=group, nth_set_label=0.0, phase=phase, file_path=path,
+                                 after_align_save_path=tiffs[group], reject=0))
+        df = pd.DataFrame(rows)
+        # A manual reject (R) on a set that also has no pulse: must never be cleared.
+        open(v.reject_flag_path(tiffs["manual"]), "w", encoding="utf-8").write("manual reject")
+        df.loc[df.group == "manual", "reject"] = 1
+
+        newly = v.apply_auto_rejects(df, reject_sets_without_uncaging=True)
+        assert [l.split(":")[0] for l in newly] == ["bad set 0"], newly
+        assert "nPulses=0" in newly[0] and "Power=0" in newly[0]
+        assert (df[df.group == "bad"].reject == 1).all() and (df[df.group == "good"].reject == 0).all()
+        assert v.NO_UNCAGING_REASON in open(v.reject_flag_path(tiffs["bad"]), encoding="utf-8").read()
+        assert not os.path.exists(v.reject_flag_path(tiffs["good"]))
+        assert v.apply_auto_rejects(df, reject_sets_without_uncaging=True) == []  # idempotent
+
+        cleared = v.apply_auto_rejects(df, reject_sets_without_uncaging=False)
+        assert [l.split(":")[0] for l in cleared] == ["bad set 0"], cleared
+        assert (df[df.group == "bad"].reject == 0).all()
+        assert not os.path.exists(v.reject_flag_path(tiffs["bad"]))
+        assert open(v.reject_flag_path(tiffs["manual"]), encoding="utf-8").read() == "manual reject"
+        assert (df[df.group == "manual"].reject == 1).all()
+        assert v.apply_auto_rejects(df, reject_sets_without_uncaging=False) == []
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--sets", nargs="*", default=[])
     a = ap.parse_args()
+    test_ignore_list_roundtrip_and_csv_column()
+    print("PASS test_ignore_list_roundtrip_and_csv_column")
+    test_ignored_pre_frame_does_not_move_the_plot()
+    print("PASS test_ignored_pre_frame_does_not_move_the_plot")
     test_replace_set_rows_keeps_order()
     print("PASS test_replace_set_rows_keeps_order")
     test_offstack_count_ignores_a_one_slice_overhang()
@@ -402,5 +482,7 @@ if __name__ == "__main__":
     print("PASS test_edit_reject_is_stored_and_does_not_unreject")
     test_edit_reject_refreshes_tiled_viewer_label()
     print("PASS test_edit_reject_refreshes_tiled_viewer_label")
+    test_no_uncaging_reject_switch_on_and_off()
+    print("PASS test_no_uncaging_reject_switch_on_and_off")
     if a.sets:
         integration(a.sets)

@@ -46,6 +46,8 @@ class ReviewFrame:
     masks: dict[str, np.ndarray] = field(default_factory=dict)
     warning: str = ""  # e.g. the uncaging plane lies outside this frame's z-stack
     note: str = ""     # small text in the lower-left corner (alignment correlation)
+    file_name: str = ""
+    ignored: bool = False
 
 
 @dataclass
@@ -193,6 +195,19 @@ def _crop_box(center_yx: tuple[float, float], shape: tuple[int, int], half: int)
     return y0, min(h, y0 + 2 * half), x0, min(w, x0 + 2 * half)
 
 
+def frame_basename(value) -> str:
+    """File name only, lower case, for matching a tile to a quantification row."""
+    return os.path.basename(str(value)).lower()
+
+
+def drop_ignored_quant_rows(quant: pd.DataFrame, ignored: set[str]) -> pd.DataFrame:
+    """Drop quantification rows whose file is in ``ignored`` (basenames)."""
+    if quant is None or not len(quant) or not ignored or "file_path" not in quant.columns:
+        return quant
+    keep = ~quant["file_path"].map(frame_basename).isin({frame_basename(n) for n in ignored})
+    return quant.loc[keep].copy()
+
+
 def normalized_quant(set_quant: pd.DataFrame, ch: int = 2) -> pd.DataFrame:
     """Pre/post rows: intensity / nAveFrame, divided by the mean of pre (pre mean = 1)."""
     q = set_quant.copy()
@@ -284,8 +299,19 @@ def select_review_picks(
 
 def load_set_review(tiff_path: str, set_quant: pd.DataFrame, *, title: str = "", ch: int = 2,
                     corr: pd.DataFrame | None = None,
-                    crop_half_px: int = CROP_HALF_PX) -> SetReview:
-    """Collect crops, ROI contours and normalized quantification for one set."""
+                    crop_half_px: int = CROP_HALF_PX,
+                    ignored_frames: set[str] | None = None,
+                    max_frames: int = MAX_REVIEW_FRAMES,
+                    priority_min: float = REVIEW_PRIORITY_MIN) -> SetReview:
+    """Collect crops, ROI contours and normalized quantification for one set.
+
+    ``max_frames`` is the number of image tiles; ``priority_min`` the post time
+    (minutes after uncaging) kept in full before the later frames are thinned. With
+    the defaults a long run fills every tile with post frames at or before
+    ``REVIEW_PRIORITY_MIN``, so nothing later is shown: raise ``max_frames``, or set
+    ``priority_min`` to ``float("inf")`` to thin the whole post series evenly, when
+    the late frames are what has to be judged.
+    """
     base = os.path.splitext(tiff_path)[0]
     stack = tifffile.imread(tiff_path).astype(np.float32)
     fi = pd.read_csv(base + "_frame_info.csv")
@@ -300,19 +326,22 @@ def load_set_review(tiff_path: str, set_quant: pd.DataFrame, *, title: str = "",
     pre = [i for i, p in enumerate(phases) if p == "pre"]
     post = [i for i, p in enumerate(phases) if p == "post"]
     unc = [i for i, p in enumerate(phases) if p.startswith("unc")]
-    q = normalized_quant(set_quant, ch)
+    ignored = {frame_basename(n) for n in (ignored_frames or set())}
+    q = normalized_quant(drop_ignored_quant_rows(set_quant, ignored), ch)
     t_by_file = {os.path.basename(str(f)).lower(): t for f, t in zip(q.file_path, q.t_min)}
     time_min_by_index = {}
     for i, name in enumerate(fi["filename"].astype(str)):
         t = t_by_file.get(name.lower())
         if t is not None and np.isfinite(t):
             time_min_by_index[i] = float(t)
-    picks = select_review_picks(pre, unc, post, time_min_by_index)
+    picks = select_review_picks(pre, unc, post, time_min_by_index,
+                                max_frames=max_frames, priority_min=priority_min)
     n_available = len(pre) + len(post) + (1 if unc else 0) + (1 if unc and unc[-1] != unc[0] else 0)
     if len(picks) < n_available:
+        window = ("the whole post series thinned evenly" if not np.isfinite(priority_min)
+                  else f"post thinned, priority through {int(priority_min)} min")
         title = (title or os.path.basename(base)) + (
-            f"   [showing {len(picks)} of {n_available} frames; "
-            f"post thinned, priority through {int(REVIEW_PRIORITY_MIN)} min]"
+            f"   [showing {len(picks)} of {n_available} frames; {window}]"
         )
 
     ref = pre[-1] if pre else 0
@@ -345,14 +374,20 @@ def load_set_review(tiff_path: str, set_quant: pd.DataFrame, *, title: str = "",
 
     frames = []
     for i, label in picks:
-        name = str(fi.filename.iloc[i]).lower()
-        if phases[i] in ("pre", "post") and name in t_by_file and np.isfinite(t_by_file[name]):
-            t = int(round(float(t_by_file[name])))
+        name = str(fi.filename.iloc[i])
+        base_name = frame_basename(name)
+        ignored_this = base_name in ignored
+        if phases[i] in ("pre", "post") and name.lower() in t_by_file and np.isfinite(t_by_file[name.lower()]):
+            t = int(round(float(t_by_file[name.lower()])))
             label = f"{label}\n{t:+d} min" if t else f"{label}\n0 min"
+        if ignored_this:
+            label = f"{label}\nIGNORED"
         frames.append(ReviewFrame(label=label, phase=phases[i], image=stack[i, y0:y1, x0:x1],
                                   masks={r: m[i, y0:y1, x0:x1] for r, m in masks.items()},
                                   warning=z_warning(i) if phases[i] in ("pre", "post") else "",
-                                  note=corr_note(name)))
+                                  note=corr_note(name.lower()),
+                                  file_name=os.path.basename(name),
+                                  ignored=ignored_this))
     n_out = sum(1 for f in frames if f.warning)
     if n_out:
         notes.append(f"{n_out} frame(s): uncaging plane outside the z-stack")
@@ -375,11 +410,21 @@ def draw_set_review(fig, review: SetReview, *, n_cols: int = REVIEW_N_COLS) -> l
     for k, f in enumerate(review.frames):
         ax = fig.add_subplot(gs[k // n_cols, k % n_cols])
         vmax = vmax_pp if f.phase in ("pre", "post") else float(np.percentile(f.image, PRE_POST_VMAX_PERCENTILE))
-        ax.imshow(f.image, cmap="gray", vmin=0, vmax=max(vmax or 1.0, 1e-6), interpolation="nearest")
+        shown = np.clip(f.image, 0, None)
+        if f.ignored:
+            shown = shown * 0.35
+        ax.imshow(shown, cmap="gray", vmin=0, vmax=max(vmax or 1.0, 1e-6), interpolation="nearest")
         for roi, m in f.masks.items():
             if m.any():
                 ax.contour(m.astype(float), [0.5], colors=ROI_COLORS[roi], linewidths=0.9)
-        color = "red" if f.warning else ("darkorange" if f.phase.startswith("unc") else "black")
+        if f.ignored:
+            color = "0.35"
+        elif f.warning:
+            color = "red"
+        elif f.phase.startswith("unc"):
+            color = "darkorange"
+        else:
+            color = "black"
         ax.set_title(f.label + (f"\n{f.warning}" if f.warning else ""), fontsize=8, color=color)
         if f.warning:
             for sp in ax.spines.values():

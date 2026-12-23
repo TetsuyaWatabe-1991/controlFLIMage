@@ -792,6 +792,7 @@ def run_tiff_uncaging_roi_respan(
     time_window_min: tuple[float, float] | None = TIME_WINDOW_MIN,
     align_reference: str = "pre1",
     gcamp_windows: dict | None = None,
+    reject_sets_without_uncaging: bool = True,
 ) -> tuple[str, str] | tuple[None, None]:
     """
     Full ROI quantification for respan highmag data using pre-built seg_masks.
@@ -838,6 +839,9 @@ def run_tiff_uncaging_roi_respan(
     fit (written on the first frame of the bin). None leaves uncaging lifetime per frame.
     skip_lifetime_analysis=True skips every lifetime fit, uncaging frames included (the bin
     setting is then ignored).
+    reject_sets_without_uncaging: True rejects sets whose uncaging FLIM header shows no pulse
+    (Power, nPulses, pulseWidth or trainRepeat 0, or uncage_whileImage off). False keeps them
+    (e.g. intended no-uncaging controls) and un-rejects sets rejected only for that reason.
     """
     if uncaging_frame_num is None:
         uncaging_frame_num = [33, 34, 35, 36, 55, 80, 144]
@@ -871,6 +875,7 @@ def run_tiff_uncaging_roi_respan(
         f"spine_roi_source: {spine_roi_source}",
         f"time_window_min: {time_window_min}",
         f"align_reference: {align_reference}",
+        f"reject_sets_without_uncaging: {reject_sets_without_uncaging}",
         "=" * 60,
     ]
 
@@ -1154,11 +1159,15 @@ def run_tiff_uncaging_roi_respan(
         # rule runs when the review viewer opens an existing pkl.
         from set_review_viewer import apply_auto_rejects
 
-        auto_rejected = apply_auto_rejects(combined_df, z_plus_minus=z_plus_minus)
+        auto_rejected = apply_auto_rejects(
+            combined_df,
+            z_plus_minus=z_plus_minus,
+            reject_sets_without_uncaging=reject_sets_without_uncaging,
+        )
         if auto_rejected:
             combined_df.to_pickle(df_save_path)
             combined_df.to_csv(df_save_path.replace(".pkl", ".csv"))
-            print("auto-rejected:")
+            print("auto-rejected / un-rejected:")
             for line in auto_rejected:
                 print(" ", line)
                 summary.append(f"auto-rejected: {line}")

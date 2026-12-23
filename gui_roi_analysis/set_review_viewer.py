@@ -16,6 +16,9 @@ Keys:
     R              toggle reject (same flag file and pkl column as the ROI table GUI).
                    Rejected sets stay in the list and keep their images and data, so a
                    mistaken reject can simply be toggled back.
+    click          a pre/post tile: ignore that frame (click again to put it back).
+                   The frame stays on screen, dimmed, and is left out of the plot and
+                   of the all-frames CSV used by the LTP script (column ignore_frame).
     Q  (or Esc)    close
 
 The uncaging frames show the uncaging position as a yellow cross on the same tissue as
@@ -32,6 +35,7 @@ change.
 Usage:
     python set_review_viewer.py                      # choose the pkl in a dialog
     python set_review_viewer.py --pkl <combined_df_respan.pkl> [--csv <..._all_frames.csv>]
+    python set_review_viewer.py --pkl <...> --api-port 8765   # also AI control (set_review_api.py)
 """
 
 from __future__ import annotations
@@ -54,7 +58,8 @@ if HERE not in sys.path:
 if os.path.dirname(HERE) not in sys.path:
     sys.path.append(os.path.dirname(HERE))
 
-from set_review_panel import draw_set_review, load_set_review  # noqa: E402
+from set_review_panel import (  # noqa: E402
+    MAX_REVIEW_FRAMES, REVIEW_PRIORITY_MIN, draw_set_review, load_set_review)
 
 CSV_SUFFIX = "_intensity_lifetime_all_frames.csv"
 
@@ -123,6 +128,47 @@ def atomic_write_pickle(df: pd.DataFrame, path: str) -> None:
 def reject_flag_path(tiff_path: str) -> str:
     """Same convention as FileSelectionGUITiffOnly._get_reject_flag_path."""
     return os.path.splitext(tiff_path)[0] + "_rejected.flag"
+
+
+def ignored_frames_path(tiff_path: str) -> str:
+    """One basename per line, next to the aligned TIFF of the set."""
+    return os.path.splitext(tiff_path)[0] + "_ignored_frames.txt"
+
+
+def read_ignored_frames(tiff_path: str) -> set[str]:
+    path = ignored_frames_path(tiff_path)
+    if not os.path.isfile(path):
+        return set()
+    names = set()
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            name = os.path.basename(line.strip())
+            if name:
+                names.add(name.lower())
+    return names
+
+
+def write_ignored_frames(tiff_path: str, names: set[str]) -> None:
+    path = ignored_frames_path(tiff_path)
+    cleaned = sorted({os.path.basename(str(n)).lower() for n in names if str(n).strip()})
+    if not cleaned:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(cleaned) + "\n")
+
+
+def apply_ignore_column(quant: pd.DataFrame, row_mask: pd.Series, ignored: set[str]) -> None:
+    """Set ignore_frame on one set's rows. Other sets are left as they are."""
+    from set_review_panel import frame_basename
+
+    if "ignore_frame" not in quant.columns:
+        quant["ignore_frame"] = 0
+    if not len(quant) or "file_path" not in quant.columns or not row_mask.any():
+        return
+    flagged = quant["file_path"].map(frame_basename).isin({frame_basename(n) for n in ignored})
+    quant.loc[row_mask, "ignore_frame"] = flagged.loc[row_mask].astype(int)
 
 
 def is_rejected(combined_df: pd.DataFrame, group: str, set_label: float, tiff_path: str) -> bool:
@@ -237,9 +283,98 @@ def apply_cutoff_rejects(combined_df: pd.DataFrame, *, crop_half: int | None = N
     return newly
 
 
-def apply_auto_rejects(combined_df: pd.DataFrame, *, z_plus_minus: int = 1) -> list[str]:
-    """Apply every automatic reject rule. Returns one line per newly rejected set."""
-    return apply_offstack_rejects(combined_df, z_plus_minus=z_plus_minus) + apply_cutoff_rejects(combined_df)
+# Written into the reject flag by apply_no_uncaging_rejects. clear_no_uncaging_rejects
+# removes only flags that contain this text, so manual and other automatic rejects stay.
+NO_UNCAGING_REASON = "no uncaging pulse: uncaging file header"
+
+
+def _uncaging_files_of_set(combined_df: pd.DataFrame, group: str, set_label: float) -> list[str]:
+    rows = combined_df[set_rows(combined_df, group, set_label)]
+    if "phase" not in rows.columns or "file_path" not in rows.columns:
+        return []
+    unc = rows[rows["phase"].astype(str).str.strip().str.lower() == "unc"]
+    return [str(p) for p in unc["file_path"].tolist() if isinstance(p, str) and p.strip()]
+
+
+def apply_no_uncaging_rejects(combined_df: pd.DataFrame) -> list[str]:
+    """Reject sets whose uncaging grab could not deliver any pulse.
+
+    The uncaging FLIM header must have uncage_whileImage on and Power, nPulses,
+    pulseWidth and trainRepeat above 0 (flim_header_check.uncaging_pulse_delivered).
+    A set with no uncaging file or an unreadable header is left alone. Same flag and
+    ``reject`` column as a manual reject; returns one line per newly rejected set.
+    """
+    try:
+        from flim_header_check import uncaging_pulse_delivered
+    except ImportError:
+        sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from flim_header_check import uncaging_pulse_delivered
+
+    if "reject" not in combined_df.columns:
+        combined_df["reject"] = 0
+    newly: list[str] = []
+    for group, set_label, tiff in list_sets(combined_df):
+        unc_files = _uncaging_files_of_set(combined_df, group, set_label)
+        if not unc_files:
+            continue
+        failed = []
+        for path in unc_files:
+            if not os.path.isfile(path):
+                continue
+            delivered, why = uncaging_pulse_delivered(path)
+            if not delivered and not why.startswith("header not readable"):
+                failed.append(f"{os.path.basename(path)} ({why})")
+        # Several uncaging files: reject only when none of them delivered a pulse.
+        n_checked = sum(os.path.isfile(p) for p in unc_files)
+        if not failed or len(failed) < n_checked:
+            continue
+        line = _mark_rejected(
+            combined_df, group, set_label, tiff,
+            f"{NO_UNCAGING_REASON} {'; '.join(failed)}",
+        )
+        if line:
+            newly.append(line)
+    return newly
+
+
+def clear_no_uncaging_rejects(combined_df: pd.DataFrame) -> list[str]:
+    """Undo rejects written by apply_no_uncaging_rejects (switch turned off).
+
+    Only sets whose flag file contains NO_UNCAGING_REASON are un-rejected; manual
+    rejects and the other automatic rejects keep their flag.
+    """
+    cleared: list[str] = []
+    if "reject" not in combined_df.columns:
+        return cleared
+    for group, set_label, tiff in list_sets(combined_df):
+        flag = reject_flag_path(tiff)
+        if not os.path.exists(flag):
+            continue
+        try:
+            text = open(flag, encoding="utf-8").read()
+        except OSError:
+            continue
+        if NO_UNCAGING_REASON not in text:
+            continue
+        os.remove(flag)
+        combined_df.loc[set_rows(combined_df, group, set_label), "reject"] = 0
+        cleared.append(f"{group} set {set_label:g}: un-rejected (reject_sets_without_uncaging is off)")
+    return cleared
+
+
+def apply_auto_rejects(combined_df: pd.DataFrame, *, z_plus_minus: int = 1,
+                       reject_sets_without_uncaging: bool = True) -> list[str]:
+    """Apply every automatic reject rule. Returns one line per changed set.
+
+    reject_sets_without_uncaging=False keeps sets whose uncaging grab delivered no pulse
+    (e.g. intended no-uncaging controls) and un-rejects sets rejected only for that.
+    """
+    lines = apply_offstack_rejects(combined_df, z_plus_minus=z_plus_minus) + apply_cutoff_rejects(combined_df)
+    if reject_sets_without_uncaging:
+        lines += apply_no_uncaging_rejects(combined_df)
+    else:
+        lines += clear_no_uncaging_rejects(combined_df)
+    return lines
 
 
 class ReviewSession:
@@ -249,7 +384,10 @@ class ReviewSession:
                  photon_threshold: int = 15, total_photon_threshold: int = 1000,
                  skip_lifetime_analysis: bool = True, uncaging_roi_keyframe_count: int | None = None,
                  show_alignment_r: bool = True, time_window_min: tuple[float, float] | None = None,
-                 uncaging_lifetime_bin_frames: int | None = None):
+                 uncaging_lifetime_bin_frames: int | None = None,
+                 reject_sets_without_uncaging: bool = True,
+                 max_review_frames: int = MAX_REVIEW_FRAMES,
+                 review_priority_min: float = REVIEW_PRIORITY_MIN):
         self.pkl_path = pkl_path
         self.csv_path = csv_path or default_csv_for_pkl(pkl_path)
         self.ch, self.zpm = ch_1or2, z_plus_minus
@@ -258,6 +396,8 @@ class ReviewSession:
         self.uncaging_lifetime_bin_frames = uncaging_lifetime_bin_frames
         self.uncaging_roi_keyframe_count = uncaging_roi_keyframe_count
         self.show_alignment_r = show_alignment_r
+        self.max_review_frames = max_review_frames
+        self.review_priority_min = review_priority_min
         self.df = pd.read_pickle(pkl_path)
         if "after_align_full_save_path" in self.df.columns:
             from gui_roi_respan_seg_masks import set_uncaging_display_columns
@@ -275,10 +415,11 @@ class ReviewSession:
                 print(f"WARNING: this pkl was analyzed without the time window {time_window_min} min; "
                       "frames outside it are still shown. Re-run the analysis "
                       "(start_with_viewer = False) to remove them.")
-        newly = apply_auto_rejects(self.df, z_plus_minus=z_plus_minus)
+        newly = apply_auto_rejects(self.df, z_plus_minus=z_plus_minus,
+                                   reject_sets_without_uncaging=reject_sets_without_uncaging)
         if newly:
             atomic_write_pickle(self.df, self.pkl_path)
-            print("auto-rejected:")
+            print("auto-rejected / un-rejected:")
             for line in newly:
                 print(" ", line)
         self.sets = list_sets(self.df)
@@ -328,7 +469,9 @@ class ReviewSession:
             except Exception as exc:  # correlation is informative only
                 print("alignment correlation not available:", repr(exc))
         r = load_set_review(tiff, sq, title=f"[{self.i + 1}/{len(self.sets)}]  {g} set {s:g}", ch=self.ch,
-                            corr=corr)
+                            corr=corr, ignored_frames=read_ignored_frames(tiff),
+                            max_frames=self.max_review_frames,
+                            priority_min=self.review_priority_min)
         r.notes = notes + r.notes
         r.rejected = self.rejected()
         r.uncaging_xy = self.uncaging_xy()
@@ -363,8 +506,32 @@ class ReviewSession:
             new_q = pd.read_csv(out) if os.path.exists(out) else None
         self._backup_once()
         self.q = replace_set_rows(self.q, new_q, grp, s)
-        atomic_write_csv(self.q, self.csv_path)
+        self._stamp_ignore_column()
         return 0 if new_q is None else len(new_q)
+
+    def _stamp_ignore_column(self) -> None:
+        """Write the current set's ignored frames into the CSV (survives re-quantify)."""
+        if len(self.q):
+            grp, s, tiff = self.current
+            apply_ignore_column(self.q, set_rows(self.q, grp, s, csv_like=True), read_ignored_frames(tiff))
+        atomic_write_csv(self.q, self.csv_path)
+
+    def toggle_ignore_frame(self, filename: str) -> bool:
+        """Ignore one pre/post file, or put it back. Returns True when it is now ignored."""
+        _, _, tiff = self.current
+        names = read_ignored_frames(tiff)
+        key = os.path.basename(str(filename)).lower()
+        if not key:
+            return False
+        now_ignored = key not in names
+        if now_ignored:
+            names.add(key)
+        else:
+            names.discard(key)
+        write_ignored_frames(tiff, names)
+        self._backup_once()
+        self._stamp_ignore_column()
+        return now_ignored
 
     def _update_pkl(self, values: dict) -> None:
         g, s, _ = self.current
@@ -464,7 +631,7 @@ def make_viewer(session: ReviewSession, edit_fn=_edit_rois_in_gui):
             super().__init__()
             self.session = session
             self.crop_axes = []
-            self.setWindowTitle("Set review  (Left/Right: move, E: edit ROI, R: reject, Q: close)")
+            self.setWindowTitle("Set review  (Left/Right: move, click a frame: ignore, E: edit ROI, R: reject, Q: close)")
             self.resize(1700, 760)
             w = QWidget()
             self.setCentralWidget(w)
@@ -489,6 +656,7 @@ def make_viewer(session: ReviewSession, edit_fn=_edit_rois_in_gui):
             self.fig = Figure(figsize=(16, 6))
             self.canvas = FigureCanvasQTAgg(self.fig)
             self.canvas.setFocusPolicy(Qt.NoFocus)
+            self.canvas.mpl_connect("button_press_event", self._on_frame_click)
             lay.addWidget(self.canvas)
             self.setFocusPolicy(Qt.StrongFocus)
             self._fill_combo()
@@ -563,6 +731,19 @@ def make_viewer(session: ReviewSession, edit_fn=_edit_rois_in_gui):
             self._update_combo_item()
             self.redraw("rejected (R again to undo)" if state else "un-rejected")
 
+        def _on_frame_click(self, event):
+            if getattr(event, "button", None) != 1 or event.inaxes is None:
+                return
+            for ax, frame in self.crop_axes:
+                if event.inaxes is not ax:
+                    continue
+                if frame.phase not in ("pre", "post") or not frame.file_name:
+                    self.status.setText("only a pre or post frame can be ignored")
+                    return
+                on = self.session.toggle_ignore_frame(frame.file_name)
+                self.redraw("ignored this frame (click again to restore)" if on else "frame included again")
+                return
+
         def keyPressEvent(self, ev):
             k = ev.key()
             if k == Qt.Key_Right:
@@ -581,8 +762,13 @@ def make_viewer(session: ReviewSession, edit_fn=_edit_rois_in_gui):
     return SetReviewViewer()
 
 
-def launch_set_review_viewer(pkl_path: str | None = None, csv_path: str | None = None, **session_kwargs):
-    """Open the viewer and block until it is closed. Without pkl_path a file dialog asks for it."""
+def launch_set_review_viewer(pkl_path: str | None = None, csv_path: str | None = None,
+                             api_port: int | None = None, **session_kwargs):
+    """Open the viewer and block until it is closed. Without pkl_path a file dialog asks for it.
+
+    api_port: also serve set_review_api on 127.0.0.1:api_port, so a program (e.g. an AI via
+    set_review_mcp_server.py) can move ROIs / reject in this window while it is open.
+    """
     from PyQt5.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -596,6 +782,10 @@ def launch_set_review_viewer(pkl_path: str | None = None, csv_path: str | None =
     session = ReviewSession(pkl_path, csv_path, **session_kwargs)
     print(f"Set review: {len(session.sets)} sets, CSV {session.csv_path}")
     viewer = make_viewer(session)
+    if api_port:
+        from set_review_api import start_viewer_api
+
+        start_viewer_api(session, viewer, api_port)
     viewer.show()
     app.exec_()
     return session
@@ -609,10 +799,19 @@ def main() -> None:
     ap.add_argument("--z-plus-minus", type=int, default=1)
     ap.add_argument("--with-lifetime", action="store_true")
     ap.add_argument("--uncaging-roi-keyframe-count", type=int, default=3)
+    ap.add_argument("--max-review-frames", type=int, default=MAX_REVIEW_FRAMES,
+                    help="image tiles per set (default %(default)s, 6 per row)")
+    ap.add_argument("--review-priority-min", type=float, default=REVIEW_PRIORITY_MIN,
+                    help="post minutes kept in full before thinning; pass inf to thin the whole "
+                         "post series evenly, so the late frames are shown too (default %(default)s)")
+    ap.add_argument("--api-port", type=int, default=None,
+                    help="also serve set_review_api on 127.0.0.1:<port> (AI control, see set_review_mcp_server.py)")
     a = ap.parse_args()
-    launch_set_review_viewer(a.pkl, a.csv, ch_1or2=a.ch, z_plus_minus=a.z_plus_minus,
+    launch_set_review_viewer(a.pkl, a.csv, api_port=a.api_port, ch_1or2=a.ch, z_plus_minus=a.z_plus_minus,
                              skip_lifetime_analysis=not a.with_lifetime,
-                             uncaging_roi_keyframe_count=a.uncaging_roi_keyframe_count)
+                             uncaging_roi_keyframe_count=a.uncaging_roi_keyframe_count,
+                             max_review_frames=a.max_review_frames,
+                             review_priority_min=a.review_priority_min)
 
 
 if __name__ == "__main__":
