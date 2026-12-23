@@ -19,6 +19,9 @@ from ltp_group_analysis import (  # noqa: E402
     assign_condition,
     build_condition_group_specs,
     exclude_uncaging_from_mean_intensity,
+    drop_ignored_frame_rows,
+    drop_sets_without_uncaging,
+    uncaging_pulses_applied,
     lighten_mpl_color,
     mean_sem_color_by_condition,
     pin_last_pre_at_uncaging,
@@ -30,8 +33,16 @@ from ltp_group_analysis import (  # noqa: E402
     apply_roi_gui_rejects,
     inclusion_census,
     inclusion_counts_by_incubation_bin,
+    assign_bracket_levels,
+    bracket_label,
     format_group_tick_label,
     format_mean_annotation,
+    format_p_label,
+    group_comparison_figsize_mm,
+    pairwise_group_stats,
+    plot_group_comparison_swarm,
+    save_combined_group_panels,
+    save_group_comparison_figure,
     grouped_spine_volume_ylim,
     mm_to_inch,
     padded_ylim,
@@ -157,6 +168,19 @@ def test_exclude_extreme_spine_volume_disabled() -> None:
     assert len(out_ts) == 1
 
 
+def test_uncaging_power_decimals_pools_nearby_powers() -> None:
+    """decimals=0 pools sessions whose power differs only by calibration noise."""
+    cfg = LTPGroupAnalysisConfig(df_save_path="x.pkl", out_csv_path="x.csv",
+                                 acquisition_start_datetime_str="2026-11-28T17:00:00.000",
+                                 condition_prefix_map={"cnt_": "control"},
+                                 condition_order=["control"])
+    assert cfg.uncaging_power_decimals == 1  # default keeps 4.0 and 4.1 apart
+    assert round_uncaging_power_mw(4.04, cfg.uncaging_power_decimals) == 4.0
+    assert round_uncaging_power_mw(4.14, cfg.uncaging_power_decimals) == 4.1
+    pooled = {round_uncaging_power_mw(v, 0) for v in (4.04, 4.14)}
+    assert pooled == {4.0}
+
+
 def test_round_uncaging_power_mw() -> None:
     assert round_uncaging_power_mw(3.91) == 3.9
     assert round_uncaging_power_mw(2.74) == 2.7
@@ -257,6 +281,173 @@ def test_plot_grouped_spine_volume_swarm_is_seaborn_swarm() -> None:
     assert all("±" in t for t in texts)
     assert tick_labels == ["Gibco", "Gibco-2"]
     assert all("(n=" not in t for t in tick_labels)
+
+
+
+def test_format_p_label() -> None:
+    assert format_p_label(0.0005) == "p < 0.001"
+    assert format_p_label(0.0055562) == "p = 0.0056"
+    assert format_p_label(0.924) == "p = 0.92"
+    assert format_p_label(float("nan")) == "p = n/a"
+
+
+def test_bracket_label_adds_stars_only_when_significant() -> None:
+    assert bracket_label(0.924) == "p = 0.92"
+    assert bracket_label(0.0056) == "** p = 0.0056"
+    assert bracket_label(0.0004) == "*** p < 0.001"
+
+
+def test_pairwise_group_stats_covers_every_pair_nearest_first() -> None:
+    rng = np.random.default_rng(0)
+    values = {
+        "a": rng.normal(0.7, 0.5, 30),
+        "b": rng.normal(0.7, 0.6, 25),
+        "c": rng.normal(0.2, 0.4, 18),
+    }
+    stats = pairwise_group_stats(values, ["a", "b", "c"])
+    assert len(stats) == 3, "three groups give three pairs"
+    # Neighbours first (span 1), then the spanning pair: the bracket stacking order.
+    assert list(zip(stats.group_a, stats.group_b)) == [("a", "b"), ("b", "c"), ("a", "c")]
+    assert list(stats.x_a) == [0, 1, 0] and list(stats.x_b) == [1, 2, 2]
+    assert list(stats.n_a) == [30, 25, 30]
+    assert (stats.welch_p.between(0, 1)).all() and (stats.mannwhitney_p.between(0, 1)).all()
+    # a vs c differ, a vs b do not.
+    assert float(stats.loc[2, "welch_p"]) < 0.05 < float(stats.loc[0, "welch_p"])
+
+
+def test_pairwise_group_stats_skips_groups_too_small_to_test() -> None:
+    stats = pairwise_group_stats({"a": [0.1, 0.2, 0.3], "b": [0.5], "c": [0.4, 0.6, 0.8]},
+                                 ["a", "b", "c"])
+    assert list(zip(stats.group_a, stats.group_b)) == [("a", "c")]
+    assert list(stats.x_a) == [0] and list(stats.x_b) == [2]
+
+
+def test_assign_bracket_levels_stacks_only_what_overlaps() -> None:
+    # Neighbours touch at x=1, so they cannot share a level; the spanning pair goes above.
+    assert assign_bracket_levels([(0, 1), (1, 2), (0, 2)]) == [0, 1, 2]
+    # Disjoint neighbours do share the bottom level.
+    assert assign_bracket_levels([(0, 1), (2, 3)]) == [0, 0]
+    assert assign_bracket_levels([]) == []
+
+
+def test_group_comparison_figsize_grows_with_groups_and_brackets() -> None:
+    w2, h2 = group_comparison_figsize_mm(2, 1)
+    w3, h3 = group_comparison_figsize_mm(3, 3)
+    assert w3 > w2, "a third group must widen the panel, not squeeze the tick labels"
+    assert h3 > h2, "stacked brackets need more height"
+
+
+def test_group_comparison_panel_has_no_overlapping_text() -> None:
+    """Render the real panel and check tick labels and brackets do not collide."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from custom_plot import plt
+
+    rng = np.random.default_rng(1)
+    values = {
+        "control gRNA": rng.normal(0.70, 0.7, 39),
+        "Grin1 gRNA": rng.normal(0.68, 0.9, 26),
+        "CaMKII gRNA": rng.normal(0.21, 0.5, 17),
+    }
+    order = ["control gRNA", "Grin1 gRNA", "CaMKII gRNA"]
+    stats = pairwise_group_stats(values, order)
+    width_mm, height_mm = group_comparison_figsize_mm(3, 3)
+    fig, ax = plt.subplots(figsize=(width_mm / 25.4, height_mm / 25.4), dpi=300)
+    info = plot_group_comparison_swarm(ax, values, order, stats=stats,
+                                       ylabel=r"$\Delta$spine volume (a.u.)", title="4 mW")
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+
+    boxes = [t.get_window_extent(renderer) for t in ax.get_xticklabels()]
+    for first, second in zip(boxes, boxes[1:]):
+        assert first.x1 < second.x0, "x tick labels overlap"
+    bracket_boxes = [t.get_window_extent(renderer) for t in ax.texts]
+    assert len(bracket_boxes) == 3, "one label per pairwise bracket"
+    for i, box_a in enumerate(bracket_boxes):
+        for box_b in bracket_boxes[i + 1:]:
+            assert not box_a.overlaps(box_b), "bracket labels overlap"
+    # Every bracket must sit above every data point.
+    highest = max(float(np.max(v)) for v in values.values())
+    assert min(b.y0 for b in bracket_boxes) > ax.transData.transform((0, highest))[1]
+    assert info["n_levels"] == 3
+    assert info["ylim"][1] > highest
+    plt.close(fig)
+
+
+def test_save_group_comparison_figure_writes_png_and_pdf(tmp_dir: str | None = None) -> None:
+    import tempfile
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+
+    values = {"a": list(np.linspace(0.0, 1.0, 12)), "b": list(np.linspace(0.5, 2.0, 14))}
+    stats = pairwise_group_stats(values, ["a", "b"])
+    with tempfile.TemporaryDirectory() as folder:
+        png = os.path.join(folder, "panel.png")
+        save_group_comparison_figure(values, ["a", "b"], png, stats=stats, ylabel="y", dpi=150)
+        pdf = os.path.splitext(png)[0] + ".pdf"
+        assert os.path.getsize(png) > 5000 and os.path.getsize(pdf) > 2000
+
+
+
+def test_save_combined_group_panels_writes_one_panel_per_signal() -> None:
+    """The GCaMP transient gets its own panel, under its own file name."""
+    import tempfile
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+
+    rng = np.random.default_rng(3)
+    rows = []
+    for cond, volume, gcamp in [("cnt_a", 0.7, 1.3), ("drug_b", 0.2, 4.6)]:
+        for v, g in zip(rng.normal(volume, 0.3, 12), rng.normal(gcamp, 0.4, 12)):
+            rows.append({"condition": cond, "uncaging_power_coherent_mW": 4.0,
+                         "delta_FF0_intensity_ch2": v,
+                         "transient_Spine_Ch1_intensity": g})
+    plot_df = pd.DataFrame(rows)
+    order = ["cnt_a", "drug_b"]
+    with tempfile.TemporaryDirectory() as folder:
+        n_volume = save_combined_group_panels(
+            plot_df, y_col="delta_FF0_intensity_ch2", ylabel="dV", file_tag="intensity",
+            group_order=order, group_colors={"cnt_a": "k", "drug_b": "r"},
+            save_folder=folder, split_by_uncaging_protocol=False)
+        n_gcamp = save_combined_group_panels(
+            plot_df, y_col="transient_Spine_Ch1_intensity", ylabel="F/F0",
+            file_tag="GCaMP_transient_Spine", group_order=order,
+            group_colors={"cnt_a": "k", "drug_b": "r"},
+            save_folder=folder, split_by_uncaging_protocol=False)
+        assert (n_volume, n_gcamp) == (1, 1)
+        names = sorted(os.listdir(folder))
+        assert "panel_intensity_swarmplot_combined_stats_4mW.png" in names
+        assert "panel_GCaMP_transient_Spine_swarmplot_combined_stats_4mW.png" in names
+        # Each panel carries its own pairwise table, with that panel's values in it.
+        gcamp_stats = pd.read_csv(
+            os.path.join(folder, "panel_GCaMP_transient_Spine_swarmplot_combined_stats_4mW.csv"))
+        assert len(gcamp_stats) == 1
+        assert gcamp_stats.mean_b.iloc[0] > 3.5, "the GCaMP panel must use the GCaMP column"
+
+
+def test_save_combined_group_panels_skips_an_all_nan_column() -> None:
+    import tempfile
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+
+    plot_df = pd.DataFrame({
+        "condition": ["cnt_a"] * 5 + ["drug_b"] * 5,
+        "uncaging_power_coherent_mW": [4.0] * 10,
+        "transient_Spine_Ch1_intensity": [np.nan] * 10,
+    })
+    with tempfile.TemporaryDirectory() as folder:
+        n = save_combined_group_panels(
+            plot_df, y_col="transient_Spine_Ch1_intensity", ylabel="F/F0",
+            file_tag="GCaMP_transient_Spine", group_order=["cnt_a", "drug_b"],
+            group_colors={}, save_folder=folder, split_by_uncaging_protocol=False)
+        assert n == 0 and os.listdir(folder) == []
 
 
 def test_pin_last_pre_at_uncaging() -> None:
@@ -409,6 +600,37 @@ def test_exclude_uncaging_from_mean_intensity() -> None:
     kept = exclude_uncaging_from_mean_intensity(df, include_uncaging=True)
     assert len(kept) == 4
     assert exclude_uncaging_from_mean_intensity(df.iloc[0:0]).empty
+
+
+def test_drop_ignored_frame_rows() -> None:
+    df = pd.DataFrame({"file_path": ["a", "b", "c"], "ignore_frame": [0, 1, "1"]})
+    out = drop_ignored_frame_rows(df)
+    assert list(out.file_path) == ["a"]
+    plain = df.drop(columns=["ignore_frame"])
+    assert list(drop_ignored_frame_rows(plain).file_path) == ["a", "b", "c"]
+
+
+def test_drop_sets_without_uncaging() -> None:
+    ok = {"State.Uncaging.Power": 67, "State.Uncaging.nPulses": 1, "State.Uncaging.pulseWidth": 6}
+    failed = {"State.Uncaging.Power": 0, "State.Uncaging.nPulses": 0, "State.Uncaging.pulseWidth": 0}
+    assert uncaging_pulses_applied(ok) and not uncaging_pulses_applied(failed)
+    assert not uncaging_pulses_applied({})
+    combined = pd.DataFrame({
+        "group": ["g1_"] * 4 + ["g2_"] * 2,
+        "nth_set_label": [0.0, 0.0, 4.0, 4.0, 4.0, 4.0],
+        "file_path": ["a1", "a_unc", "b1", "b_unc", "c1", "c_unc"],
+        "phase": ["pre", "unc", "pre", "unc", "pre", "unc"],
+    })
+    full = pd.DataFrame({"group": ["g1_", "g1_", "g2_"], "set_label": [0.0, 4.0, 4.0],
+                         "file_path": ["a1", "b1", "c1"]})
+    c2, f2, bad = drop_sets_without_uncaging(
+        combined, full, {"a_unc": ok, "b_unc": failed, "c_unc": ok})
+    assert bad == ["b_unc"]
+    # Only set 4 of g1_ goes; set 4 of another group stays.
+    assert list(c2.file_path) == ["a1", "a_unc", "c1", "c_unc"]
+    assert list(f2.file_path) == ["a1", "c1"]
+    c3, f3, bad3 = drop_sets_without_uncaging(combined, full, {"a_unc": ok})
+    assert bad3 == [] and len(c3) == len(combined) and len(f3) == len(full)
 
 
 def test_signal_columns_and_folder() -> None:
@@ -646,11 +868,22 @@ def main() -> int:
         test_exclude_extreme_spine_volume,
         test_exclude_extreme_spine_volume_disabled,
         test_round_uncaging_power_mw,
+        test_uncaging_power_decimals_pools_nearby_powers,
         test_select_summary_spines_combines_powers,
         test_combine_labeled_spine_tables_and_ylim,
         test_combine_empty_group_raises,
         test_mm_to_inch,
         test_format_group_tick_label,
+        test_format_p_label,
+        test_bracket_label_adds_stars_only_when_significant,
+        test_pairwise_group_stats_covers_every_pair_nearest_first,
+        test_pairwise_group_stats_skips_groups_too_small_to_test,
+        test_assign_bracket_levels_stacks_only_what_overlaps,
+        test_group_comparison_figsize_grows_with_groups_and_brackets,
+        test_group_comparison_panel_has_no_overlapping_text,
+        test_save_group_comparison_figure_writes_png_and_pdf,
+        test_save_combined_group_panels_writes_one_panel_per_signal,
+        test_save_combined_group_panels_skips_an_all_nan_column,
         test_format_mean_annotation,
         test_plot_grouped_spine_volume_swarm_is_seaborn_swarm,
         test_pin_last_pre_at_uncaging,
@@ -659,6 +892,8 @@ def main() -> int:
         test_inclusion_counts_pool_conditions_in_two_hour_bins,
         test_roi_gui_rejects_count_as_rejected_without_a_reason_split,
         test_exclude_uncaging_from_mean_intensity,
+        test_drop_ignored_frame_rows,
+        test_drop_sets_without_uncaging,
     ]
     failed = 0
     for fn in tests:

@@ -403,9 +403,9 @@ class Multiarea_from_lowmag():
         )
         return dest_x, dest_y, dest_z
 
-    def update_corrected_lowmag_from_highmag_pos(self, FLIMageCont, pos_id) -> None:
+    def update_corrected_lowmag_from_highmag_pos(self, FLIMageCont, pos_id, n_samples: int = 5) -> None:
         """Infer corrected lowmag center from the current aligned highmag motor position."""
-        x, y, z = FLIMageCont.get_position()
+        x, y, z = FLIMageCont.get_position(n_samples=n_samples)
         off = self.high_mag_relpos_dict[pos_id]
         self.corrected_lowmag_xyz_um = [
             x - FLIMageCont.directionMotorX * off["x_um"],
@@ -462,6 +462,36 @@ class Multiarea_from_lowmag():
                 )
         return mismatched
 
+    def apply_highmag_setting(
+        self,
+        FLIMageCont,
+        pos_id,
+        file_counter,
+        load_setting=True,
+        use_load_setting_lite=False,
+    ):
+        """Send the highmag acquisition setting, file name, zoom and counter (no stage move).
+
+        Args:
+            pos_id: highmag field id.
+            file_counter: FLIM index the next grab writes.
+            load_setting: If False, keep the current FLIMage Acq and only send name/zoom/counter.
+            use_load_setting_lite: If True, use remote LoadSettingLite (skip GUI).
+        """
+        if load_setting:
+            cmd = "LoadSettingLite" if use_load_setting_lite else "LoadSetting"
+            FLIMageCont.flim.sendCommand(f"{cmd}, {self.high_mag_setting_path}")
+
+        namestem = f"{self.lowmag_basename}_highmag_{pos_id}_"
+        zoom = self.resolve_high_mag_zoom(pos_id)
+
+        # One ReSetup/FillGUI for baseName + zoom + counter (not three).
+        FLIMageCont.flim.sendCommand("BeginStateBatch")
+        FLIMageCont.flim.sendCommand(f'State.Files.baseName = "{namestem}"')
+        FLIMageCont.flim.sendCommand(f"State.Acq.zoom = {zoom}")
+        FLIMageCont.flim.sendCommand(f"State.Files.fileCounter = {file_counter}")
+        FLIMageCont.flim.sendCommand("EndStateBatch")
+
     def send_highmag_acq_info(
         self,
         FLIMageCont,
@@ -489,20 +519,14 @@ class Multiarea_from_lowmag():
         """
         # Keep a copy of the started script next to the FLIM files (once per folder and run).
         snapshot_main_script(self.files_folder(FLIMageCont))
-        if load_setting:
-            cmd = "LoadSettingLite" if use_load_setting_lite else "LoadSetting"
-            FLIMageCont.flim.sendCommand(f"{cmd}, {self.high_mag_setting_path}")
-
-        namestem = f"{self.lowmag_basename}_highmag_{pos_id}_"
-        zoom = self.resolve_high_mag_zoom(pos_id)
         counter = self.count_high_mag_flimfiles(pos_id=pos_id, FLIMageCont=FLIMageCont)
-
-        # One ReSetup/FillGUI for baseName + zoom + counter (not three).
-        FLIMageCont.flim.sendCommand("BeginStateBatch")
-        FLIMageCont.flim.sendCommand(f'State.Files.baseName = "{namestem}"')
-        FLIMageCont.flim.sendCommand(f"State.Acq.zoom = {zoom}")
-        FLIMageCont.flim.sendCommand(f"State.Files.fileCounter = {counter}")
-        FLIMageCont.flim.sendCommand("EndStateBatch")
+        self.apply_highmag_setting(
+            FLIMageCont,
+            pos_id,
+            counter,
+            load_setting=load_setting,
+            use_load_setting_lite=use_load_setting_lite,
+        )
 
         FLIMageCont.relative_zyx_um = [
             (-1) * self.high_mag_relpos_dict[pos_id]["z_um"],
@@ -525,8 +549,8 @@ class Multiarea_from_lowmag():
             )
         return dest, counter
     
-    def update_pos_fromcurrent(self, FLIMageCont):
-        self.corrected_lowmag_xyz_um = FLIMageCont.get_position()
+    def update_pos_fromcurrent(self, FLIMageCont, n_samples: int = 5):
+        self.corrected_lowmag_xyz_um = FLIMageCont.get_position(n_samples=n_samples)
     
     # def go_to_lowmag_center_pos(self, FLIMageCont, FastMS2k):
     #     dest_x,dest_y,dest_z = self.corrected_lowmag_xyz_um
@@ -554,17 +578,17 @@ class Multiarea_from_lowmag():
     #                          z_mm = dest_z/10**3)
     #     FLIMageCont.flim.sendCommand('MotorReopen')
 
-    def go_to_lowmag_center_pos(self, FLIMageCont):
+    def go_to_lowmag_center_pos(self, FLIMageCont, fast=False):
         dest_x,dest_y,dest_z = self.corrected_lowmag_xyz_um        
-        FLIMageCont.go_to_absolute_pos_motor_checkstate(dest_x, dest_y, dest_z)
+        FLIMageCont.go_to_absolute_pos_motor_checkstate(dest_x, dest_y, dest_z, fast=fast)
         # time.sleep(1)
         
-    def go_to_relative_pos_after_(self, relative_zyx_um, FLIMageCont):
-        x,y,z=FLIMageCont.get_position()        
+    def go_to_relative_pos_after_(self, relative_zyx_um, FLIMageCont, fast=False):
+        x,y,z=FLIMageCont.get_position(n_samples=1 if fast else 5)        
         dest_x = x - FLIMageCont.directionMotorX * relative_zyx_um[2]
         dest_y = y - FLIMageCont.directionMotorY * relative_zyx_um[1]
         dest_z = z - FLIMageCont.directionMotorZ * relative_zyx_um[0]
-        FLIMageCont.go_to_absolute_pos_motor_checkstate(dest_x, dest_y, dest_z)
+        FLIMageCont.go_to_absolute_pos_motor_checkstate(dest_x, dest_y, dest_z, fast=fast)
 
 
 

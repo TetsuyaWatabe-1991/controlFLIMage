@@ -456,9 +456,121 @@ def pos_id_after_delete(deleted_pos_id: int, n_remaining: int) -> int:
     return int(deleted_pos_id)
 
 
+def step_assigned_pos(current_pos: int, n_positions: int, delta: int) -> int:
+    """1-based assigned position after a left (-1) or right (+1) step.
+
+    The ends do not wrap. With nothing selected, right selects the first
+    position and left selects the last.
+    """
+    n = int(n_positions)
+    if n < 1:
+        return 0
+    current = int(current_pos)
+    if current < 1 or current > n:
+        return 1 if int(delta) > 0 else n
+    nxt = current + int(delta)
+    if nxt < 1:
+        return 1
+    if nxt > n:
+        return n
+    return nxt
+
+
+def step_z_slice(current_z: int, n_slices: int, delta: int) -> int:
+    """1-based Z after an up (+1) or down (-1) step, clamped to the stack."""
+    n = int(n_slices)
+    if n < 1:
+        return 1
+    nxt = int(current_z) + int(delta)
+    if nxt < 1:
+        return 1
+    if nxt > n:
+        return n
+    return nxt
+
+
+def pos_slider_upper(n_positions: int, minimum_upper: int = 20) -> int:
+    """Slider maximum that can still show every assigned position."""
+    return max(int(minimum_upper), int(n_positions))
+
+
+def viewer_should_redraw(event) -> bool:
+    """True only for events that change the slice or the markers."""
+    return event in {"-GRAPH-", "pos", "Update", "Z", "Intensity", "Assign", "Delete"}
+
+
+def is_pointer_motion_event(event) -> bool:
+    """Mouse-move and button-release events from the image graph."""
+    return isinstance(event, str) and (event.endswith("+MOVE") or event.endswith("+UP"))
+
+
+def key_event_is_repeat(now_ms: int, last_ms, min_interval_ms: int = 120) -> bool:
+    """True when the same key is still auto-repeating."""
+    if last_ms is None:
+        return False
+    delta = int(now_ms) - int(last_ms)
+    if delta < 0:
+        return False
+    return delta < int(min_interval_ms)
+
+
+_VIEWER_KEY_BINDS = (
+    ("<F1>", "-KEY-F1-"),
+    ("<F4>", "-KEY-F4-"),
+    ("<Left>", "-KEY-LEFT-"),
+    ("<Right>", "-KEY-RIGHT-"),
+    ("<Up>", "-KEY-UP-"),
+    ("<Down>", "-KEY-DOWN-"),
+)
+
+
+def _bind_viewer_keys(window):
+    """Bind Assign/Delete/position/Z keys on the window and every child widget.
+
+    Binding on the focused widget itself runs before the slider class binding,
+    so returning ``break`` keeps the arrow keys from also moving a slider.
+    """
+    def _handler(event, key):
+        now = int(getattr(event, "time", 0))
+        if key_event_is_repeat(now, last_key_ms.get(key)):
+            return "break"
+        last_key_ms[key] = now
+        window.write_event_value(key, None)
+        return "break"
+
+    last_key_ms = {}
+
+    widgets = [window.TKroot]
+    for element in window.element_list():
+        widget = getattr(element, "Widget", None)
+        if widget is not None:
+            widgets.append(widget)
+    for widget in widgets:
+        for sequence, key in _VIEWER_KEY_BINDS:
+            widget.bind(sequence, lambda e, k=key: _handler(e, k))
+
+
+def _unbind_viewer_keys(window):
+    widgets = []
+    try:
+        widgets.append(window.TKroot)
+        for element in window.element_list():
+            widget = getattr(element, "Widget", None)
+            if widget is not None:
+                widgets.append(widget)
+        for widget in widgets:
+            for sequence, _key in _VIEWER_KEY_BINDS:
+                widget.unbind(sequence)
+    except Exception:
+        pass
+
+
 def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[], show_text = "",
                                       lowmag_zoom=None, highmag_zoom=None):
-    first_text_at_upper = "Click each position and click assign"
+    first_text_at_upper = (
+        "Click, then Assign or F1. F4 deletes the selected position. "
+        "Left/Right: previous/next position. Up/Down: Z."
+    )
     col_dict = {
         "clicked_currentZ": "white",
         "clicked_differentZ": "cyan",
@@ -510,7 +622,7 @@ def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[],
                     ],
                 [
                     sg.Text(first_text_at_upper, key='notification', font='Arial 10', 
-                            text_color='black', background_color='white', size=(60, 2))
+                            text_color='black', background_color='white', size=(90, 2))
                     ],
                 [
                     sg.Graph(
@@ -536,8 +648,8 @@ def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[],
 
                 [
                     sg.Text(key='-INFO-', size=(30, 1)),
-                    sg.Button('Assign', size=(20, 2)),
-                    sg.Button('Delete', size=(20, 2)),
+                    sg.Button('Assign  F1', key='Assign', size=(20, 2)),
+                    sg.Button('Delete  F4', key='Delete', size=(20, 2)),
                     sg.Button('Reset', size=(20, 2)),
                     sg.Button('OK', size=(20, 2))
                     ]
@@ -547,12 +659,20 @@ def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[],
     window = sg.Window("Z stack viewer with delete", layout, finalize=True)
     graph = window["-GRAPH-"]  # type: sg.Graph
     graph.draw_image(data=data, location = img_paste_loc)
+    if len(ZYX_pixel_clicked_list) > 20:
+        window['pos'].update(range=(0, pos_slider_upper(len(ZYX_pixel_clicked_list))))
+    _bind_viewer_keys(window)
+    try:
+        graph.set_focus()
+    except Exception:
+        pass
 
     x=-1
     y=-1
     NthSlice = 1
 
     First = True
+    cached_slice = None
     while True:
         if First:
             First = False
@@ -560,10 +680,40 @@ def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[],
             event = "-GRAPH-"
         else:
             event, values = window.read()
+        if event == sg.WIN_CLOSED or values is None:
+            break
+        if is_pointer_motion_event(event):
+            continue
         ShowIntensityMax = values['Intensity']
 
         if len(TiffShape)==3:
             NthSlice = int(values['Z'])
+
+        if event == "-KEY-F1-":
+            event = "Assign"
+        elif event == "-KEY-F4-":
+            event = "Delete"
+        elif event in ("-KEY-LEFT-", "-KEY-RIGHT-"):
+            delta = -1 if event == "-KEY-LEFT-" else 1
+            n_pos = len(ZYX_pixel_clicked_list)
+            current_pos = int(values['pos'])
+            next_pos = step_assigned_pos(current_pos, n_pos, delta)
+            if n_pos < 1:
+                window['notification'].update("No assigned position.")
+            elif next_pos != current_pos:
+                values['pos'] = next_pos
+                window['pos'].update(
+                    next_pos, range=(0, pos_slider_upper(n_pos))
+                )
+                event = "pos"
+        elif event in ("-KEY-UP-", "-KEY-DOWN-") and len(TiffShape) == 3:
+            delta = 1 if event == "-KEY-UP-" else -1
+            next_z = step_z_slice(int(values['Z']), NumOfZ, delta)
+            values['Z'] = next_z
+            window['Z'].update(next_z)
+            NthSlice = next_z
+            window['notification'].update(f"Z {next_z}")
+            event = "Z"
 
         if event == sg.WIN_CLOSED:
             break
@@ -584,9 +734,14 @@ def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[],
             x, y = values["-GRAPH-"]
                 
         if event ==  'Assign':
-            z,y,x = NthSlice - 1, y, x
-            ZYX_pixel_clicked_list.append([z, y, x])
-            x=-1; y=-1
+            if x < 0 or y < 0:
+                window['notification'].update("Click on the image before Assign")
+            else:
+                z = NthSlice - 1
+                ZYX_pixel_clicked_list.append([z, y, x])
+                window['pos'].update(range=(0, pos_slider_upper(len(ZYX_pixel_clicked_list))))
+                x = -1
+                y = -1
             
         if event == 'Delete':
             if values['pos'] >= 1 and len(ZYX_pixel_clicked_list) >= values['pos']:
@@ -594,7 +749,9 @@ def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[],
                 deleted_pos = ZYX_pixel_clicked_list.pop(deleted_id - 1)
                 next_id = pos_id_after_delete(deleted_id, len(ZYX_pixel_clicked_list))
                 values['pos'] = next_id
-                window['pos'].update(next_id)
+                window['pos'].update(
+                    next_id, range=(0, pos_slider_upper(len(ZYX_pixel_clicked_list)))
+                )
                 if next_id >= 1:
                     z_display = int(ZYX_pixel_clicked_list[next_id - 1][0]) + 1
                     NthSlice = z_display
@@ -612,13 +769,18 @@ def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[],
             else:
                 window['notification'].update("No position selected to delete")
             
-        if event == "-GRAPH-" or "pos" or 'Update' or 'Z' or "Intensity" or 'Assign' or 'Delete':
-            im_PIL = tiffarray_to_PIL_8bit(stack_array,
-                                           vmax = ShowIntensityMax,  
-                                           show_size_yx = resize_yx_shape,
-                                           return_ratio = False, 
-                                           NthSlice = NthSlice)
-            data = PILimg_to_data(im_PIL)
+        if viewer_should_redraw(event):
+            cache_key = (int(NthSlice), float(ShowIntensityMax))
+            if cached_slice is None or cached_slice[0] != cache_key:
+                im_PIL = tiffarray_to_PIL_8bit(stack_array,
+                                               vmax = ShowIntensityMax,  
+                                               show_size_yx = resize_yx_shape,
+                                               return_ratio = False, 
+                                               NthSlice = NthSlice)
+                data = PILimg_to_data(im_PIL)
+                cached_slice = (cache_key, data)
+            else:
+                data = cached_slice[1]
             graph.draw_image(data=data, location=img_paste_loc)
             graph.draw_point((x,y), size=5, color = col_dict["clicked_now"])
 
@@ -665,6 +827,7 @@ def z_stack_multi_z_click_with_delete(stack_array, pre_assigned_pix_zyx_list=[],
                                      each_x_pix])
             break
         
+    _unbind_viewer_keys(window)
     return pix_zyx_list
 
 def threeD_array_click(stack_array,Text="Click",SampleImg=None,

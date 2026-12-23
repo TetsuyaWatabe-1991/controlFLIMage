@@ -11,6 +11,7 @@ import math
 import os
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -251,8 +252,13 @@ def ensure_respan_analysis(
     channel: int = 2,
     rerun: bool = False,
     nnunet_fold: str | int = "all",
+    bright_pass: bool = False,
 ) -> tuple[Path, Path]:
-    """Run RESPAN from FLIM if outputs are missing."""
+    """Run RESPAN from FLIM if outputs are missing.
+
+    bright_pass: when RESPAN runs, also segment a brightness-equalized copy so dim
+    branches next to a soma or bright shaft are found (respan_runner.bright_pass).
+    """
     from respan_runner.run_batch_stacks import _resolve_nnunet_fold  # noqa: E402
     from respan_runner.run_from_flim import run_from_flim  # noqa: E402
 
@@ -272,6 +278,7 @@ def ensure_respan_analysis(
             rerun=rerun,
             skip_overlays=True,
             nnunet_fold=nnunet_fold,
+            bright_pass=bright_pass,
         )
     if not tiff_path.exists() or not json_path.exists():
         raise FileNotFoundError(f"RESPAN export missing for {flim_path}")
@@ -2518,12 +2525,24 @@ def _compute_spine_geometry(
     }
 
 
-def _add_nearest_neighbor_xy(rows: list[dict[str, Any]], xy_pixel_um: float) -> None:
-    coords = np.array([[float(r["x"]), float(r["y"])] for r in rows], dtype=np.float64)
-    spine_ids = [int(float(r["spine_id"])) for r in rows]
-    for idx, row in enumerate(rows):
-        dists = np.hypot(coords[:, 0] - coords[idx, 0], coords[:, 1] - coords[idx, 1])
-        dists[idx] = np.inf
+def _add_nearest_neighbor_xy(
+    rows: list[dict[str, Any]],
+    xy_pixel_um: float,
+    reference_rows: list[dict[str, Any]] | None = None,
+) -> None:
+    """Nearest other RESPAN spine (XY) per row, among ``reference_rows`` (default: rows).
+
+    Normal-pass rows use the default, so spines found only by the bright-structure pass
+    never change a normal-pass spine's nearest neighbour (a typicality model input).
+    """
+    ref = rows if reference_rows is None else reference_rows
+    coords = np.array([[float(r["x"]), float(r["y"])] for r in ref], dtype=np.float64)
+    spine_ids = [int(float(r["spine_id"])) for r in ref]
+    for row in rows:
+        own = [i for i, r in enumerate(ref) if r is row]
+        x, y = (coords[own[0]] if own else (float(row["x"]), float(row["y"])))
+        dists = np.hypot(coords[:, 0] - x, coords[:, 1] - y)
+        dists[own] = np.inf
         nearest_idx = int(np.argmin(dists))
         nearest_px = float(dists[nearest_idx])
         row["nearest_neighbor_xy_um"] = nearest_px * xy_pixel_um
@@ -2536,6 +2555,8 @@ def _add_nearest_neighbor_xy(rows: list[dict[str, Any]], xy_pixel_um: float) -> 
 SPINE_SELECTION_MODES = ("typicality", "auto_rating")
 BATCH_SELECTION_COLUMNS = ("selection", "typicality_score", "typicality_score_model", "typicality_gates_failed",
                            "batch_excluded")
+# Which RESPAN analysis a spine comes from (only written when the bright pass ran).
+LABEL_SOURCE_COLUMNS = ("respan_label_source", "bright_pass_respan_id")
 TYPICALITY_DIR = Path(__file__).resolve().parents[3] / "ongoing" / "ASIcontroller" / "spine_typicality"
 
 
@@ -2572,6 +2593,133 @@ def typicality_for_mushrooms(
         return None
 
 
+@dataclass
+class BrightPassSpines:
+    """Spines found only by the bright-structure pass (second RESPAN analysis).
+
+    rows: their RESPAN rows with ``spine_id`` = reported id (``BRIGHT_ID_OFFSET`` + id in
+    the merged-label analysis) and ``bright_pass_respan_id`` = the id in that analysis.
+    class_labels_zyx / respan_volumes: labels and instance volumes of that analysis.
+    """
+
+    rows: list[dict[str, Any]]
+    class_labels_zyx: np.ndarray
+    respan_volumes: dict[str, np.ndarray] | None
+    merged_id: dict[int, int]
+    run_dir: Path
+
+    def is_bright(self, spine_id: int) -> bool:
+        return int(spine_id) in self.merged_id
+
+
+def _load_bright_pass_spines(
+    run_dir: Path,
+    tiff_stem: str,
+    normal_label_path: Path,
+    *,
+    verbose: bool = True,
+) -> BrightPassSpines | None:
+    """Spines of the merged-label analysis that sit on bright-pass labels, or None.
+
+    None when the run had no bright pass, the pass added nothing, or the second
+    analysis did not complete.
+    """
+    from respan_runner.bright_pass import (  # noqa: E402
+        attribute_bright_pass_rows,
+        bright_pass_spine_id,
+        load_added_mask,
+        merged_run_outputs,
+    )
+
+    out = merged_run_outputs(run_dir, tiff_stem)
+    if out is None:
+        return None
+    merged_dir, merged_label_path, merged_csv = out
+    merged_rows = load_spine_rows(merged_csv, missing_ok=True)
+    if not merged_rows:
+        return None
+    merged_labels = tf.imread(merged_label_path)
+    added = load_added_mask(run_dir, tiff_stem)
+    normal_labels = tf.imread(normal_label_path) if normal_label_path.is_file() else np.zeros_like(merged_labels)
+    if added is None or added.shape != merged_labels.shape or normal_labels.shape != merged_labels.shape:
+        print("  WARNING: bright-pass outputs do not match this run; using normal-pass spines only")
+        return None
+    flags = attribute_bright_pass_rows(
+        merged_labels, normal_labels, added, [(float(r["y"]), float(r["x"])) for r in merged_rows]
+    )
+    rows: list[dict[str, Any]] = []
+    merged_id: dict[int, int] = {}
+    for row, flag in zip(merged_rows, flags):
+        if not flag:
+            continue
+        mid = int(float(row["spine_id"]))
+        new_id = bright_pass_spine_id(mid)
+        row = dict(row)
+        row["spine_id"] = str(new_id)
+        row["bright_pass_respan_id"] = mid
+        rows.append(row)
+        merged_id[new_id] = mid
+    if verbose:
+        print(f"  bright-structure pass: {len(rows)} spine(s) found only by the bright pass "
+              f"(of {len(merged_rows)} in the merged-label analysis)")
+    if not rows:
+        return None
+    return BrightPassSpines(rows, merged_labels, load_respan_volumes(merged_dir, tiff_stem), merged_id, merged_dir)
+
+
+def load_bright_pass_spines(
+    run_dir: Path,
+    tiff_stem: str,
+    normal_label_path: Path,
+    *,
+    verbose: bool = True,
+) -> BrightPassSpines | None:
+    """Spines of the merged-label analysis that sit on bright-pass labels, or None.
+
+    None also when the bright-pass outputs cannot be read: the normal-pass spines never
+    depend on them.
+    """
+    try:
+        return _load_bright_pass_spines(run_dir, tiff_stem, normal_label_path, verbose=verbose)
+    except Exception as exc:  # never lose the normal-pass spines
+        print(f"  WARNING: bright-pass outputs not read ({exc!r}); using normal-pass spines only")
+        return None
+
+
+def _typicality_for_sources(
+    zyx: np.ndarray,
+    class_labels_zyx: np.ndarray,
+    bright: BrightPassSpines | None,
+    mushrooms: dict[int, dict[str, Any]],
+    xy_pixel_um: float,
+    z_pixel_um: float,
+) -> tuple[dict[int, dict[str, Any]], float] | None:
+    """Typicality of normal-pass spines on the normal labels (as without the bright pass)
+    and of bright-pass spines on the merged labels.
+
+    None (auto_rating fallback for the FLIM) when scoring of the normal-pass spines
+    fails; bright-pass spines whose scoring fails fall back to auto_rating on their own.
+    """
+    normal = {sid: m for sid, m in mushrooms.items() if bright is None or not bright.is_bright(sid)}
+    extra = {sid: m for sid, m in mushrooms.items() if bright is not None and bright.is_bright(sid)}
+    scores: dict[int, dict[str, Any]] = {}
+    threshold: float | None = None
+    if normal:
+        res = typicality_for_mushrooms(zyx, class_labels_zyx, normal, xy_pixel_um, z_pixel_um)
+        if res is None:
+            return None
+        scores.update(res[0])
+        threshold = res[1]
+    if extra:
+        res = typicality_for_mushrooms(zyx, bright.class_labels_zyx, extra, xy_pixel_um, z_pixel_um)
+        if res is not None:
+            scores.update(res[0])
+            threshold = res[1] if threshold is None else threshold
+    if threshold is None:
+        return None
+    return scores, threshold
+
+
 def detect_mushroom_from_flim_respan(
     flim_path: str | Path,
     *,
@@ -2594,8 +2742,16 @@ def detect_mushroom_from_flim_respan(
     z_edge_reject_slices: int = Z_EDGE_REJECT_SLICES,
     selection: str = "typicality",
     typicality_threshold: float | None = None,
+    bright_pass: bool = False,
 ) -> list[dict[str, Any]]:
     """Run RESPAN on a FLIM file, keep mushroom spines only, and save markers.
+
+    bright_pass: when RESPAN (re)runs, also segment a brightness-equalized copy so dim
+    branches next to a soma or bright shaft are found (respan_runner.bright_pass). The
+    normal-pass spines and everything reported for them come from RESPAN's usual
+    analysis, exactly as without the bright pass; spines only the bright pass finds are
+    added from a second analysis of the merged labels, with ids BRIGHT_ID_OFFSET + id
+    and respan_label_source = "bright_pass".
 
     selection: "typicality" (default; ini excluded = 0 when typicality score >=
     typicality_threshold, default = the model's threshold, 0.6) or "auto_rating" (legacy,
@@ -2636,7 +2792,7 @@ def detect_mushroom_from_flim_respan(
     )
 
     tiff_path, json_path = ensure_respan_analysis(
-        flim_path, channel=channel, rerun=rerun_respan
+        flim_path, channel=channel, rerun=rerun_respan, bright_pass=bright_pass
     )
     run_dir = respan_run_dir_for_channel(flim_path, channel)
     csv_path = run_dir / "Tables" / f"{tiff_path.stem}_detected_spines.csv"
@@ -2652,7 +2808,8 @@ def detect_mushroom_from_flim_respan(
             out_path=label_path.parent / f"{tiff_path.stem}_label_z_mip_volumes.png",
             min_dendrite_vol_um=1.0,
         )
-    if not csv_path.is_file():
+    bright = load_bright_pass_spines(run_dir, tiff_path.stem, label_path) if bright_pass else None
+    if not csv_path.is_file() and bright is None:
         print(
             "  RESPAN produced no detected_spines.csv "
             "(no dendrites passed volume threshold or no spines found)."
@@ -2661,9 +2818,12 @@ def detect_mushroom_from_flim_respan(
             flim_path, reason="no_detected_spines_csv"
         )
         return []
-    rows = load_spine_rows(csv_path)
+    rows = load_spine_rows(csv_path, missing_ok=bright is not None)
     _add_nearest_neighbor_xy(rows, xy_pixel_um)
-    if not rows:
+    if bright is not None:
+        # Spines only the bright pass found see every spine as a neighbour.
+        _add_nearest_neighbor_xy(bright.rows, xy_pixel_um, reference_rows=rows + bright.rows)
+    if not rows and bright is None:
         print("  detected_spines.csv is empty; no spines to assign.")
         mark_highmag_batch_processed_empty(
             flim_path, reason="empty_detected_spines_csv"
@@ -2672,9 +2832,7 @@ def detect_mushroom_from_flim_respan(
 
     zyx = tf.imread(tiff_path)
     image_shape_yx = (int(zyx.shape[1]), int(zyx.shape[2]))
-
-    mushrooms = filter_mushroom_spines_respan(
-        rows,
+    mushroom_filter_kwargs = dict(
         use_bandpass=use_bandpass,
         min_shaft_to_head_um=min_shaft_to_head_um,
         max_head_to_dend_um=max_head_to_dend_um,
@@ -2683,6 +2841,8 @@ def detect_mushroom_from_flim_respan(
         image_shape_yx=image_shape_yx,
         edge_exclude_percent=edge_exclude_percent,
     )
+
+    mushrooms = filter_mushroom_spines_respan(rows, **mushroom_filter_kwargs)
     n_before = len(mushrooms)
     mushrooms = dedupe_mushrooms_by_xy_respan(
         mushrooms,
@@ -2695,13 +2855,29 @@ def detect_mushroom_from_flim_respan(
             f"  mushroom dedupe: {n_before} -> {len(mushrooms)} "
             f"(removed {n_before - len(mushrooms)} near-duplicate spines)"
         )
+    bright_mushrooms: dict[int, dict[str, Any]] = {}
+    n_before_bright = 0
+    if bright is not None:
+        bright_mushrooms = filter_mushroom_spines_respan(bright.rows, **mushroom_filter_kwargs)
+        n_before_bright = len(bright_mushrooms)
+        bright_mushrooms = dedupe_mushrooms_by_xy_respan(
+            bright_mushrooms,
+            xy_pixel_um,
+            dedupe_mushroom_xy_sep_um,
+            all_rows=rows + bright.rows,
+        )
+        print(f"  bright-structure pass: {len(bright_mushrooms)} mushroom candidate(s) "
+              f"from {len(bright.rows)} bright-pass spine(s)")
 
     savefolder = savefolder_from_flim_path(str(flim_path))
     base_name = base_name_from_flim_path(str(flim_path))
     os.makedirs(savefolder, exist_ok=True)
 
     mip_img = zyx.max(axis=0).astype(np.float32)
-    class_labels_zyx = tf.imread(label_path)
+    if label_path.is_file():
+        class_labels_zyx = tf.imread(label_path)
+    else:  # only bright-pass spines: the normal analysis wrote no labels
+        class_labels_zyx = np.zeros_like(bright.class_labels_zyx)
     respan_volumes = load_respan_volumes(run_dir, tiff_path.stem)
     if respan_volumes is None:
         print(
@@ -2713,16 +2889,30 @@ def detect_mushroom_from_flim_respan(
 
     low_int_mask_2d = build_low_intensity_mask_2d(zyx)
 
-    for spine_id, mushroom_info in mushrooms.items():
-        mushroom_info["geometry"] = _compute_spine_geometry(
-            mushroom_info["row"],
-            zyx,
-            class_labels_zyx,
-            xy_pixel_um,
-            respan_volumes,
-            spine_id,
-            low_int_mask_2d=low_int_mask_2d,
-        )
+    def _source_of(spine_id: int) -> tuple[np.ndarray, dict[str, np.ndarray] | None, int]:
+        """(class labels, instance volumes, id in those volumes) of a spine's analysis."""
+        if bright is not None and bright.is_bright(spine_id):
+            return bright.class_labels_zyx, bright.respan_volumes, bright.merged_id[int(spine_id)]
+        return class_labels_zyx, respan_volumes, spine_id
+
+    mushrooms.update(bright_mushrooms)
+    for spine_id, mushroom_info in list(mushrooms.items()):
+        labels_src, volumes_src, volume_id = _source_of(spine_id)
+        try:
+            mushroom_info["geometry"] = _compute_spine_geometry(
+                mushroom_info["row"],
+                zyx,
+                labels_src,
+                xy_pixel_um,
+                volumes_src,
+                volume_id,
+                low_int_mask_2d=low_int_mask_2d,
+            )
+        except Exception as exc:
+            if bright is None or not bright.is_bright(spine_id):
+                raise  # normal-pass spines behave exactly as without the bright pass
+            print(f"  WARNING: bright-pass spine {spine_id} dropped: geometry failed ({exc!r})")
+            del mushrooms[spine_id]
 
     n_before_shaft_fit = len(mushrooms)
     mushrooms = filter_mushrooms_by_shaft_fit_radius(mushrooms, xy_pixel_um)
@@ -2746,15 +2936,30 @@ def detect_mushroom_from_flim_respan(
         save_respan_overview_pngs(mip_img, mushrooms, savefolder, base_name)
 
     z_triplet_dir = run_dir / "Validation_Data" / "Z_slice_triplets" / tiff_path.stem
-    if save_z_triplets and mushrooms:
+    normal_part = {sid: m for sid, m in mushrooms.items() if bright is None or not bright.is_bright(sid)}
+    if save_z_triplets and normal_part:
         save_z_triplet_overlays(
             zyx,
             class_labels_zyx,
-            mushrooms,
+            normal_part,
             z_triplet_dir,
             tiff_path.stem,
             respan_volumes=respan_volumes,
         )
+    if save_z_triplets and bright is not None:
+        bright_part = {bright.merged_id[sid]: m for sid, m in mushrooms.items() if bright.is_bright(sid)}
+        if bright_part:
+            try:
+                save_z_triplet_overlays(
+                    zyx,
+                    bright.class_labels_zyx,
+                    bright_part,
+                    z_triplet_dir / "bright_pass",
+                    tiff_path.stem,
+                    respan_volumes=bright.respan_volumes,
+                )
+            except Exception as exc:  # preview images only
+                print(f"  WARNING: bright-pass z-slice previews not saved ({exc!r})")
 
     if not mushrooms:
         print("  no mushroom spines detected")
@@ -2767,9 +2972,19 @@ def detect_mushroom_from_flim_respan(
     if n_removed:
         print(f"  cleared {n_removed} prior mushroom spine output file(s) in {savefolder}")
 
+    def _is_bright(spine_id: int) -> bool:
+        return bright is not None and bright.is_bright(spine_id)
+
+    # Per-source counts, so a normal-pass spine's row reads as without the bright pass.
+    n_final = {False: sum(not _is_bright(s) for s in mushrooms), True: sum(_is_bright(s) for s in mushrooms)}
+    n_candidates_by_source = {False: len(rows), True: len(bright.rows) if bright is not None else 0}
+    n_before_by_source = {False: n_before, True: n_before_bright}
+
     typicality: dict[int, dict[str, Any]] | None = None
     if selection == "typicality":
-        res = typicality_for_mushrooms(zyx, class_labels_zyx, mushrooms, xy_pixel_um, z_pixel_um)
+        res = _typicality_for_sources(
+            zyx, class_labels_zyx, bright, mushrooms, xy_pixel_um, z_pixel_um
+        )
         if res is not None:
             typicality, model_thr = res
             thr = float(typicality_threshold) if typicality_threshold is not None else model_thr
@@ -2825,10 +3040,11 @@ def detect_mushroom_from_flim_respan(
             save_mask_2d_tiff(geom["bg_circle_mask"], bg_mask_path)
             saved_parts.append(f"{SEG_MASK_SUBFOLDER}/masks")
 
+        labels_src, volumes_src, volume_id = _source_of(spine_id)
         if save_per_spine_png:
             save_mushroom_overlay_png_respan(
                 zyx,
-                class_labels_zyx,
+                labels_src,
                 head_zyx,
                 uncaging_zyx,
                 geom["dend_slope"],
@@ -2878,13 +3094,13 @@ def detect_mushroom_from_flim_respan(
 
         if save_per_mushroom_z_triplets:
             save_mushroom_z_triplet_overlays(
-                spine_id,
+                volume_id,
                 mushroom_info,
                 zyx,
-                class_labels_zyx,
+                labels_src,
                 Path(savefolder),
                 stem,
-                respan_volumes=respan_volumes,
+                respan_volumes=volumes_src,
             )
 
         if saved_parts:
@@ -2918,9 +3134,9 @@ def detect_mushroom_from_flim_respan(
                 z_pixel_um=z_pixel_um,
                 min_shaft_to_head_um=min_shaft_to_head_um,
                 dedupe_sep_um=dedupe_mushroom_xy_sep_um,
-                n_candidates=len(rows),
-                n_mushroom_before_dedupe=n_before,
-                n_mushroom_after_dedupe=len(mushrooms),
+                n_candidates=n_candidates_by_source[_is_bright(spine_id)],
+                n_mushroom_before_dedupe=n_before_by_source[_is_bright(spine_id)],
+                n_mushroom_after_dedupe=n_final[_is_bright(spine_id)],
                 png_path=pngpath if save_per_spine_png else "",
                 ini_path=inipath if save_per_spine_ini else "",
                 spine_mask_path=str(spine_mask_path) if save_per_spine_seg_tiff else "",
@@ -2943,6 +3159,11 @@ def detect_mushroom_from_flim_respan(
             typicality_gates_failed=typ["gates_failed"] if typ is not None else "",
             batch_excluded=ini_excluded if save_per_spine_ini else np.nan,
         )
+        if bright is not None:
+            feature_rows[-1]["respan_label_source"] = "bright_pass" if _is_bright(spine_id) else "normal"
+            feature_rows[-1]["bright_pass_respan_id"] = (
+                bright.merged_id[int(spine_id)] if _is_bright(spine_id) else np.nan
+            )
 
     save_mushroom_features_csv(savefolder, base_name, feature_rows)
 
@@ -3384,7 +3605,7 @@ def load_flim_respan_review_bundle(
         for rec in pd.read_csv(feature_csv).to_dict(orient="records"):
             feature_by_spine_id[int(rec["respan_spine_id"])] = rec
 
-    return {
+    bundle = {
         "flim_path": str(flim_path),
         "savefolder": savefolder,
         "base_name": base_name,
@@ -3400,6 +3621,88 @@ def load_flim_respan_review_bundle(
         "feature_by_spine_id": feature_by_spine_id,
         "feature_csv": str(feature_csv),
         "low_int_mask_2d": build_low_intensity_mask_2d(zyx),
+    }
+    _attach_bright_pass_to_review_bundle(bundle, run_dir, tiff_path.stem, label_path)
+    return bundle
+
+
+def _attach_bright_pass_to_review_bundle(
+    bundle: dict[str, Any],
+    run_dir: Path,
+    tiff_stem: str,
+    label_path: Path,
+) -> None:
+    """Add the spines found only by the bright-structure pass to a review bundle.
+
+    Their rows join ``detected_rows`` (ids BRIGHT_ID_OFFSET + id) and their voxels join
+    the bundle's ``spines_filtered`` where no normal-pass spine is, so the review GUI
+    lists, highlights and picks them. The labels and volumes they were measured on stay
+    in ``bundle["bright_pass"]`` (used through review_bundle_for_spine). Normal-pass
+    spines keep exactly the labels and volumes of the normal analysis. A spine id that
+    already is a row of the normal analysis (e.g. drawn by hand) keeps that row.
+    """
+    try:
+        bright = load_bright_pass_spines(Path(run_dir), tiff_stem, Path(label_path), verbose=False)
+    except Exception as exc:  # never block the review
+        print(f"  WARNING: bright-pass spines not loaded for review ({exc!r})")
+        return
+    if bright is None:
+        return
+    rows = bundle["detected_rows"]
+    merged_id = {sid: mid for sid, mid in bright.merged_id.items() if sid not in rows}
+    if not merged_id:
+        return
+    for row in bright.rows:
+        if int(row["spine_id"]) in merged_id:
+            rows[int(row["spine_id"])] = row
+    own_volumes = None
+    if bright.respan_volumes is not None:
+        sf_merged = bright.respan_volumes["spines_filtered"]
+        remapped = sf_merged.astype(np.result_type(sf_merged.dtype, np.uint16), copy=True)
+        for sid, mid in merged_id.items():
+            remapped[sf_merged == mid] = sid
+        own_volumes = dict(bright.respan_volumes, spines_filtered=remapped)
+        normal_volumes = bundle.get("respan_volumes")
+        if normal_volumes is not None and normal_volumes["spines_filtered"].shape == sf_merged.shape:
+            sf_normal = normal_volumes["spines_filtered"]
+            shown = sf_normal.astype(np.result_type(sf_normal.dtype, np.uint16), copy=True)
+            for sid, mid in merged_id.items():
+                shown[(sf_merged == mid) & (sf_normal == 0)] = sid
+            bundle["respan_volumes"] = dict(normal_volumes, spines_filtered=shown)
+    bundle["bright_pass"] = {
+        "merged_id": merged_id,
+        "class_labels_zyx": bright.class_labels_zyx,
+        "respan_volumes": own_volumes,
+        "merged_run_dir": str(bright.run_dir),
+    }
+
+
+def review_bundle_for_spine(bundle: dict[str, Any], spine_id: int) -> dict[str, Any]:
+    """The review bundle as one spine's own analysis sees it.
+
+    Normal-pass spines get the bundle itself. Spines found only by the bright-structure
+    pass get a shallow copy whose class labels and instance volumes are those of the
+    merged-label analysis (instance id = reported id), so their geometry is computed
+    as in the batch.
+    """
+    bright = bundle.get("bright_pass")
+    if not bright or int(spine_id) not in bright["merged_id"]:
+        return bundle
+    view = dict(bundle)
+    view["class_labels_zyx"] = bright["class_labels_zyx"]
+    view["respan_volumes"] = bright["respan_volumes"]
+    return view
+
+
+def review_label_source_columns(bundle: dict[str, Any], spine_id: int) -> dict[str, Any]:
+    """LABEL_SOURCE_COLUMNS for a spine exported from a review bundle ({} without a bright pass)."""
+    bright = bundle.get("bright_pass")
+    if not bright:
+        return {}
+    mid = bright["merged_id"].get(int(spine_id))
+    return {
+        "respan_label_source": "normal" if mid is None else "bright_pass",
+        "bright_pass_respan_id": np.nan if mid is None else int(mid),
     }
 
 
@@ -3418,6 +3721,7 @@ def get_spine_outline_mask_2d(
     if row is None:
         return None
 
+    bundle = review_bundle_for_spine(bundle, spine_id)
     class_labels_zyx = bundle["class_labels_zyx"]
     respan_volumes = bundle.get("respan_volumes")
     head_z = float(row["z"])
@@ -3460,7 +3764,7 @@ def upsert_feature_csv_row(
     old = next((r for r in rows if int(r.get("respan_spine_id", -1)) == spine_id), None)
     if old is not None:
         feature_row = dict(feature_row)
-        for k in BATCH_SELECTION_COLUMNS:
+        for k in BATCH_SELECTION_COLUMNS + LABEL_SOURCE_COLUMNS:
             if k in old and k not in feature_row:
                 feature_row[k] = old[k]
     rows = [r for r in rows if int(r.get("respan_spine_id", -1)) != spine_id]
@@ -3490,6 +3794,7 @@ def export_single_mushroom_spine(
     row = bundle["detected_rows"].get(int(spine_id))
     if row is None:
         raise ValueError(f"RESPAN spine_id {spine_id} not found in detected_spines.csv")
+    bundle = review_bundle_for_spine(bundle, int(spine_id))
 
     savefolder = bundle["savefolder"]
     base_name = bundle["base_name"]
@@ -3629,6 +3934,7 @@ def export_single_mushroom_spine(
         auto_rating_label=auto_rating_label,
         auto_rating_reason=auto_rating_reason,
     )
+    feature_row.update(review_label_source_columns(bundle, int(spine_id)))
     upsert_feature_csv_row(savefolder, base_name, feature_row)
 
     return {

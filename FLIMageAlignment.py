@@ -7,6 +7,7 @@ Created on Thu Dec  8 19:56:34 2022
 import os,glob,math,re
 from pathlib import Path
 from FLIMageFileReader2 import FileReader
+from flim_header_check import grab_shape, shape_mismatch
 import matplotlib.pyplot as plt
 import numpy as np
 from skimage.registration import phase_cross_correlation
@@ -554,7 +555,25 @@ def flim_files_to_nparray(filelist,ch=0,normalize_by_averageNum=True):
     FourDimList=[]
     timestamp_list,relative_sec_list = [],[]
     First=True
+    # Header-only layout check before any pixel data is loaded. A file grabbed with
+    # other settings (e.g. 11 slices x 80 frames) can need several GiB and used to
+    # raise MemoryError here before the shape comparison below could skip it.
+    ref_shape = None
     for file_path in filelist:
+        if ref_shape is None:
+            try:
+                ref_shape = grab_shape(file_path)
+            except Exception as exc:
+                print(file_path, "<- header not readable:", repr(exc))
+                ref_shape = None
+        else:
+            try:
+                reason = shape_mismatch(ref_shape, grab_shape(file_path))
+            except Exception as exc:
+                reason = f"header not readable: {exc!r}"
+            if reason is not None:
+                print(file_path, '<- skipped read (layout differs from', filelist[0], ':', reason, ')')
+                continue
         iminfo = FileReader()
         print(file_path)
         iminfo.read_imageFile(file_path, True) 

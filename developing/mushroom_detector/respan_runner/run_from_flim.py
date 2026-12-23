@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import os
@@ -12,6 +13,13 @@ from datetime import datetime
 from pathlib import Path
 
 from respan_runner.bootstrap import ensure_respan_syspath
+from respan_runner.bright_pass import (
+    bright_pass_hook,
+    clear_bright_pass_outputs,
+    merged_run_dir,
+    prepare_merged_run,
+    write_added_mask_on_label_grid,
+)
 from respan_runner.export_z_overlays import export_z_overlays
 from respan_runner.paths import nnunet_predict_bat, respan_model_dir
 from respan_runner.run_batch_stacks import (
@@ -21,6 +29,7 @@ from respan_runner.run_batch_stacks import (
     _run_subfolder_name,
     _write_analysis_settings,
 )
+from respan_runner.run_dir_reset import release_logger_handlers, remove_tree
 
 ensure_respan_syspath()
 
@@ -37,7 +46,7 @@ NNUNET_PREDICT_BAT = nnunet_predict_bat()
 def _build_logger(run_dir: Path) -> logging.Logger:
     logger = logging.getLogger("respan_from_flim")
     logger.setLevel(logging.DEBUG)
-    logger.handlers.clear()
+    release_logger_handlers(logger)
 
     log_path = run_dir / f"RESPAN_Log_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log"
     formatter = logging.Formatter("%(message)s")
@@ -79,7 +88,7 @@ def _setup_run_folder(
 ) -> Path:
     run_dir = run_parent / _run_subfolder_name(tiff_path)
     if run_dir.exists() and rerun:
-        shutil.rmtree(run_dir)
+        remove_tree(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     run_parent.mkdir(parents=True, exist_ok=True)
 
@@ -112,8 +121,16 @@ def run_from_flim(
     skip_analysis: bool = False,
     skip_overlays: bool = False,
     nnunet_fold: str | int = "all",
+    bright_pass: bool = False,
 ) -> dict:
-    """Export .flim to ZYX TIFF, run RESPAN, and write Z overlays."""
+    """Export .flim to ZYX TIFF, run RESPAN, and write Z overlays.
+
+    With ``bright_pass`` the stack is also segmented from a brightness-equalized copy
+    (see ``respan_runner.bright_pass``). The run folder keeps the normal labels and
+    RESPAN's usual analysis of them, exactly as without the bright pass; when the bright
+    pass added labels, a second analysis of the merged labels runs in
+    ``<run_dir>/bright_pass/merged_run``.
+    """
     flim_path = flim_path.resolve()
     if not flim_path.exists():
         raise FileNotFoundError(f"FLIM file not found: {flim_path}")
@@ -141,6 +158,7 @@ def run_from_flim(
     logger.info(f"  exported TIFF: {tiff_path}")
     logger.info(f"  run folder: {run_dir}")
 
+    merged_run: Path | None = None
     if not skip_analysis:
         settings, locations = respan_main.initialize_RESPAN(str(run_dir) + os.sep)
         _configure_settings(settings, nnunet_fold=nnunet_fold)
@@ -151,10 +169,25 @@ def run_from_flim(
             )
         logger.info(f"  nnUNet fold: {settings.nnunet_fold}")
 
-        log = sr.restore_and_segment(settings, locations, logger)
+        logger.info(f"  Bright-structure pass: {'on' if bright_pass else 'off'}")
+        clear_bright_pass_outputs(run_dir)
+        with bright_pass_hook(sr, run_dir, enabled=bright_pass, logger=logger):
+            log = sr.restore_and_segment(settings, locations, logger)
         if log != 0 or settings.Track:
             raise RuntimeError(f"RESPAN segmentation failed with code {log}")
+        # The analysis changes its settings; the second analysis starts from this state.
+        settings_after_segmentation = None
+        if bright_pass:
+            try:
+                settings_after_segmentation = copy.deepcopy(settings)
+            except Exception as exc:  # the normal analysis runs regardless
+                logger.info(f"  WARNING: bright pass: settings not copied ({exc!r}); "
+                            "no second analysis, only normal-pass spines are reported.")
         imgan.analyze_spines(settings, locations, log, logger)
+        if settings_after_segmentation is not None:
+            merged_run = _analyze_merged_labels(
+                run_dir, tiff_path, settings_after_segmentation, log, logger
+            )
         logger.info("RESPAN analysis complete.")
 
     overlay_dir = None
@@ -180,7 +213,44 @@ def run_from_flim(
         "run_dir": str(run_dir),
         "overlay_dir": str(overlay_dir) if overlay_dir else None,
         "spine_count": spine_count,
+        "bright_pass": bool(bright_pass),
+        "bright_pass_merged_run": str(merged_run) if merged_run else None,
     }
+
+
+def _analyze_merged_labels(
+    run_dir: Path,
+    tiff_path: Path,
+    settings: object,
+    log: int,
+    logger: logging.Logger,
+) -> Path | None:
+    """Second RESPAN analysis on the merged labels, only when the bright pass added labels.
+
+    Returns the folder of that analysis, or None. Any failure here, setting up the folder
+    included (e.g. a path beyond the Windows MAX_PATH limit), is logged, the incomplete
+    folder is removed, and the normal analysis stays the result of the run.
+    """
+    merged_dir: Path | None = None
+    try:
+        merged_dir = prepare_merged_run(run_dir, tiff_path.stem, run_dir / tiff_path.name)
+        if merged_dir is None:
+            logger.info("  Bright pass added no labels: no second analysis.")
+            return None
+        logger.info(f"  Bright pass: analysing the merged labels in {merged_dir}")
+        _, merged_locations = respan_main.initialize_RESPAN(str(merged_dir) + os.sep)
+        imgan.analyze_spines(settings, merged_locations, log, logger)
+        write_added_mask_on_label_grid(
+            run_dir,
+            tiff_path.stem,
+            merged_dir / "Validation_Data" / "Segmentation_Labels" / tiff_path.name,
+        )
+    except Exception as exc:  # the normal analysis stays valid
+        logger.info(f"  WARNING: analysis of the merged labels failed ({exc!r}); "
+                    "only normal-pass spines are reported.")
+        shutil.rmtree(merged_run_dir(run_dir), ignore_errors=True)
+        return None
+    return merged_dir
 
 
 def _parse_args() -> argparse.Namespace:
@@ -207,6 +277,11 @@ def _parse_args() -> argparse.Namespace:
         default="all",
         help="nnUNet fold: 'all' (fold_all checkpoint) or 0-4 if present in model dir.",
     )
+    parser.add_argument(
+        "--bright-pass",
+        action="store_true",
+        help="Also segment an intensity-compressed copy to find dim branches next to bright structures.",
+    )
     return parser.parse_args()
 
 
@@ -222,6 +297,7 @@ def main() -> int:
         skip_analysis=args.skip_analysis,
         skip_overlays=args.skip_overlays,
         nnunet_fold=args.nnunet_fold,
+        bright_pass=args.bright_pass,
     )
     print("\n=== Done ===")
     for key, value in result.items():

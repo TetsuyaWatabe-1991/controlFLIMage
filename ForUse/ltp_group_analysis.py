@@ -12,6 +12,7 @@ import glob
 import json
 import os
 import sys
+import warnings
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -20,6 +21,7 @@ import seaborn as sns
 from scipy import stats as scipy_stats
 from scipy.stats import ttest_ind
 import matplotlib
+from matplotlib import patheffects as path_effects
 
 matplotlib.rcParams["font.family"] = "sans-serif"
 matplotlib.rcParams["font.sans-serif"] = ["Arial"]
@@ -269,6 +271,11 @@ class LTPGroupAnalysisConfig:
     binned_time_xlim_max: float = 35.0
     bin_time_threshold_sec: float = 5.0
     bin_percent_median: float = 0.99
+    # Width of the mean±SEM time bins, in seconds. None estimates it from the pre/post
+    # imaging interval. Set it when that estimate is wrong, e.g. when sets were imaged on
+    # different intervals: a bin narrower than the interval splits the sets over
+    # neighbouring bins, which halves n per point and makes the mean zig-zag.
+    time_bin_sec: float | None = None
     powermeter_folder: str = (
         r"//RY-LAB-WS04/Users/yasudalab/Documents/Tetsuya_Imaging/powermeter"
     )
@@ -306,6 +313,11 @@ class LTPGroupAnalysisConfig:
     # uncaging file), e.g. "Culture media, 30 pulses 1.95 Hz". The combined statistics
     # compare the conditions within each protocol.
     split_by_uncaging_protocol: bool = False
+    # Decimals kept when the uncaging power (coherent mW) is derived from the header
+    # percentage. Plots and statistics are split by this value, so sessions whose power
+    # differs only by calibration noise (e.g. 4.0 vs 4.1 mW) stay apart at the default 1.
+    # Set 0 to pool them into one power group when they are meant to be analysed together.
+    uncaging_power_decimals: int = 1
 
 
 SIGNALS = ("intensity", "lifetime")
@@ -559,11 +571,17 @@ def assign_binned_min_everymin(
     time_col: str = "aligned_time_sec",
     time_threshold: float = 5.0,
     bin_percent_median: float = 0.99,
+    bin_sec_override: float | None = None,
 ) -> pd.DataFrame:
-    """Floor-divide aligned time by typical pre/post interval.
+    """Floor-divide aligned time by the typical pre/post interval.
 
     Same method as read_flimagecsv.everymin_normalize and
     example_gui_usage_reduce_asking.py (binned_sec / binned_min).
+
+    The estimated width is rounded to the nearest whole minute, not down: an interval of
+    118.8 s (a nominal 2 min) would otherwise floor to a 60 s bin, half the interval, so
+    every bin would hold only about half the sets and the mean would zig-zag between two
+    different subsets. ``bin_sec_override`` skips the estimate altogether.
     """
     out = df.copy()
     out["delta_sec"] = np.nan
@@ -575,16 +593,21 @@ def assign_binned_min_everymin(
         out.loc[prepost.index[:-1], "delta_sec"] = np.diff(t)
 
     valid = out["delta_sec"] > time_threshold
-    if valid.any():
-        bin_sec = float(out.loc[valid, "delta_sec"].median()) * bin_percent_median
-        bin_sec = 60.0 * (bin_sec // 60.0)
+    if bin_sec_override is not None and bin_sec_override > 0:
+        bin_sec = float(bin_sec_override)
+        print(f"Time bin width: {bin_sec:g} sec ({bin_sec / 60.0:g} min), set by the caller")
     else:
-        bin_sec = 0.0
-    if bin_sec <= 0:
-        bin_sec = 60.0
-        print("Warning: could not estimate bin_sec from delta_sec; using 60 s")
-    else:
-        print(f"Time bin width: {bin_sec:g} sec ({bin_sec / 60.0:g} min)")
+        if valid.any():
+            interval = float(out.loc[valid, "delta_sec"].median()) * bin_percent_median
+            bin_sec = 60.0 * round(interval / 60.0)
+        else:
+            bin_sec = 0.0
+        if bin_sec <= 0:
+            bin_sec = 60.0
+            print("Warning: could not estimate bin_sec from delta_sec; using 60 s")
+        else:
+            print(f"Time bin width: {bin_sec:g} sec ({bin_sec / 60.0:g} min), "
+                  f"from a median interval of {out.loc[valid, 'delta_sec'].median():.1f} sec")
 
     out["binned_sec"] = bin_sec * (out[time_col] // bin_sec)
     out["binned_min"] = out["binned_sec"] / 60.0
@@ -1418,6 +1441,363 @@ def add_significance_bracket(
     )
 
 
+def format_p_label(p: float) -> str:
+    """Exact p value for a figure bracket, with the usual '< 0.001' floor."""
+    value = float(p)
+    if not np.isfinite(value):
+        return "p = n/a"
+    if value < 0.001:
+        return "p < 0.001"
+    return f"p = {value:.2g}"
+
+
+def bracket_label(p: float) -> str:
+    """Bracket text: the exact p, preceded by stars when it is significant."""
+    stars = p_to_stars(float(p))
+    label = format_p_label(p)
+    return label if stars == "n.s." else f"{stars} {label}"
+
+
+def pairwise_group_stats(
+    values_by_group: Mapping[str, Sequence[float]], order: Sequence[str]
+) -> pd.DataFrame:
+    """Welch and Mann-Whitney for every pair of groups.
+
+    Pairs come out by increasing distance in ``order`` and then left to right, which is
+    also the order the significance brackets are stacked in, so neighbouring comparisons
+    sit closest to the data. Groups with fewer than two finite values are skipped.
+
+    Returns one row per pair with the indices, n, mean, SEM, both p values and the stars
+    of the Welch test (the primary test of this module).
+    """
+    rows: list[dict] = []
+    present = [g for g in order if g in values_by_group]
+    n_groups = len(present)
+    clean = {}
+    for g in present:
+        vals = np.asarray(list(values_by_group[g]), dtype=float)
+        clean[g] = vals[np.isfinite(vals)]
+    for span in range(1, n_groups):
+        for i in range(n_groups - span):
+            j = i + span
+            a, b = clean[present[i]], clean[present[j]]
+            if len(a) < 2 or len(b) < 2:
+                continue
+            welch = ttest_ind(a, b, equal_var=False, nan_policy="omit")
+            mw = scipy_stats.mannwhitneyu(a, b, alternative="two-sided")
+            rows.append({
+                "group_a": present[i], "group_b": present[j], "x_a": i, "x_b": j,
+                "n_a": int(len(a)), "n_b": int(len(b)),
+                "mean_a": float(np.mean(a)), "mean_b": float(np.mean(b)),
+                "std_a": float(np.std(a, ddof=1)), "std_b": float(np.std(b, ddof=1)),
+                "sem_a": float(scipy_stats.sem(a)), "sem_b": float(scipy_stats.sem(b)),
+                "welch_t": float(welch.statistic), "welch_p": float(welch.pvalue),
+                "mannwhitney_u": float(mw.statistic), "mannwhitney_p": float(mw.pvalue),
+                "stars_welch": p_to_stars(float(welch.pvalue)),
+            })
+    return pd.DataFrame(rows, columns=[
+        "group_a", "group_b", "x_a", "x_b", "n_a", "n_b", "mean_a", "mean_b",
+        "std_a", "std_b", "sem_a", "sem_b", "welch_t", "welch_p", "mannwhitney_u",
+        "mannwhitney_p", "stars_welch"])
+
+
+def assign_bracket_levels(pairs: Sequence[tuple[int, int]]) -> list[int]:
+    """Stacking level of each significance bracket, so that none overlap.
+
+    A bracket goes on the lowest free level; two brackets share a level only when
+    their x ranges do not touch. Level 0 is closest to the data.
+    """
+    placed: list[tuple[int, int, int]] = []
+    levels: list[int] = []
+    for x0, x1 in pairs:
+        lo, hi = (x0, x1) if x0 <= x1 else (x1, x0)
+        level = 0
+        while any(lv == level and not (hi < plo or phi < lo) for lv, plo, phi in placed):
+            level += 1
+        placed.append((level, lo, hi))
+        levels.append(level)
+    return levels
+
+
+def group_comparison_figsize_mm(n_groups: int, n_bracket_levels: int) -> tuple[float, float]:
+    """Panel size in mm: one column per group, one extra strip per bracket level.
+
+    Fixing the width per group is what keeps the tick labels from running into each
+    other when a third or fourth group is added.
+    """
+    width = 20.0 + 17.0 * max(int(n_groups), 1)
+    height = 58.0 + 6.0 * max(int(n_bracket_levels), 0)
+    return width, height
+
+
+def plot_group_comparison_swarm(
+    ax,
+    values_by_group: Mapping[str, Sequence[float]],
+    order: Sequence[str],
+    *,
+    stats: pd.DataFrame | None = None,
+    colors: Mapping[str, str] | None = None,
+    ylabel: str = "",
+    title: str = "",
+    font_pt: float = 7.0,
+    point_size: float | None = None,
+    show_zero_line: bool = True,
+) -> dict:
+    """Publication-style beeswarm of one value per spine, with mean +/- SEM and brackets.
+
+    Every spine is a dot placed by seaborn's swarm layout (no random jitter, no hidden
+    points). The group mean is a black line across the swarm with a white halo so it
+    stays readable on dark dots, and the SEM is a vertical bar on it. Significance
+    brackets come from ``stats`` (``pairwise_group_stats``) and are stacked by
+    ``assign_bracket_levels``, so a three-group panel tests all three pairs instead of
+    only the first two.
+
+    Returns ``{"ylim": (lo, hi), "n_levels": int}``.
+    """
+    present = [g for g in order if g in values_by_group
+               and len(np.asarray(list(values_by_group[g]), dtype=float)) > 0]
+    if not present:
+        raise ValueError("no group has any value to plot")
+    clean = {}
+    for g in present:
+        vals = np.asarray(list(values_by_group[g]), dtype=float)
+        clean[g] = vals[np.isfinite(vals)]
+    long_df = pd.DataFrame([{"group_label": g, "value": v} for g in present for v in clean[g]])
+
+    if point_size is None:
+        biggest = max((len(v) for v in clean.values()), default=1)
+        point_size = 3.0 if biggest <= 40 else 2.5
+    palette = {g: (colors or {}).get(g, "0.35") for g in present}
+    with warnings.catch_warnings():
+        # seaborn warns when it cannot keep every point inside the category width; the
+        # points are still all drawn, which is what matters here.
+        warnings.simplefilter("ignore")
+        sns.swarmplot(x="group_label", y="value", data=long_df, order=present,
+                      hue="group_label", palette=palette, legend=False,
+                      size=point_size, linewidth=0.3, edgecolor="white",
+                      alpha=0.9, zorder=2, ax=ax)
+
+    all_values = np.concatenate([clean[g] for g in present]) if present else np.array([0.0])
+    y_min, y_max = float(np.min(all_values)), float(np.max(all_values))
+    span = max(y_max - y_min, 0.2)
+
+    half = 0.26
+    for i, g in enumerate(present):
+        vals = clean[g]
+        if not len(vals):
+            continue
+        mean = float(np.mean(vals))
+        # SD, not SEM: the bar beside a column of individual points shows how spread the
+        # spines are, which SEM hides because it shrinks with n.
+        std = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+        line, = ax.plot([i - half, i + half], [mean, mean], color="black", lw=1.4,
+                        solid_capstyle="butt", zorder=5)
+        line.set_path_effects([path_effects.withStroke(linewidth=2.6, foreground="white")])
+        bar = ax.errorbar(i, mean, yerr=std, fmt="none", ecolor="black", elinewidth=1.2,
+                          capsize=2.6, capthick=1.2, zorder=5)
+        for artist in bar.lines[1] + bar.lines[2]:
+            artist.set_path_effects([path_effects.withStroke(linewidth=2.2, foreground="white")])
+
+    if show_zero_line:
+        ax.axhline(0.0, color="0.75", lw=0.6, ls=(0, (4, 3)), zorder=1)
+
+    rows = [] if stats is None or not len(stats) else list(stats.itertuples(index=False))
+    levels = assign_bracket_levels([(int(r.x_a), int(r.x_b)) for r in rows])
+    step = 0.090 * span
+    base = y_max + 0.055 * span
+    for row, level in zip(rows, levels):
+        y = base + level * step
+        ax.plot([row.x_a, row.x_a, row.x_b, row.x_b],
+                [y, y + 0.016 * span, y + 0.016 * span, y], lw=0.7, c="black",
+                clip_on=False, zorder=6)
+        ax.text((row.x_a + row.x_b) / 2.0, y + 0.021 * span, bracket_label(row.welch_p),
+                ha="center", va="bottom", fontsize=font_pt - 0.5, color="black", clip_on=False)
+
+    n_levels = (max(levels) + 1) if levels else 0
+    top = base + max(n_levels - 1, 0) * step + (0.085 * span if n_levels else 0.05 * span)
+    ylim = (min(y_min - 0.06 * span, 0.0 if show_zero_line else y_min - 0.06 * span), top)
+    ax.set_ylim(ylim)
+    ax.set_xlim(-0.6, len(present) - 0.4)
+    ax.set_xticks(range(len(present)))
+    ax.set_xticklabels([format_group_tick_label(g, len(clean[g]), show_n=True) for g in present],
+                       fontsize=font_pt)
+    ax.set_xlabel("")
+    ax.set_ylabel(ylabel, fontsize=font_pt + 1)
+    if title:
+        ax.set_title(title, fontsize=font_pt + 1, pad=4)
+    ax.tick_params(axis="both", labelsize=font_pt, width=0.6, length=2.5, pad=2)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_linewidth(0.6)
+    return {"ylim": ylim, "n_levels": n_levels}
+
+
+def save_group_comparison_figure(
+    values_by_group: Mapping[str, Sequence[float]],
+    order: Sequence[str],
+    save_path: str,
+    *,
+    stats: pd.DataFrame | None = None,
+    colors: Mapping[str, str] | None = None,
+    ylabel: str = "",
+    title: str = "",
+    dpi: int = 600,
+    font_pt: float = 7.0,
+) -> str:
+    """Write the comparison panel as PNG and, beside it, PDF for figure assembly."""
+    present = [g for g in order if g in values_by_group]
+    levels = assign_bracket_levels(
+        [] if stats is None or not len(stats)
+        else [(int(a), int(b)) for a, b in zip(stats["x_a"], stats["x_b"])])
+    n_levels = (max(levels) + 1) if levels else 0
+    width_mm, height_mm = group_comparison_figsize_mm(len(present), n_levels)
+    fig, ax = plt.subplots(figsize=(mm_to_inch(width_mm), mm_to_inch(height_mm)), dpi=dpi)
+    plot_group_comparison_swarm(ax, values_by_group, order, stats=stats, colors=colors,
+                                ylabel=ylabel, title=title, font_pt=font_pt)
+    out_dir = os.path.dirname(save_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    fig.savefig(save_path, dpi=dpi, bbox_inches="tight", facecolor="white", pad_inches=0.02)
+    fig.savefig(os.path.splitext(save_path)[0] + ".pdf", bbox_inches="tight",
+                facecolor="white", pad_inches=0.02)
+    plt.close(fig)
+    return save_path
+
+
+def save_combined_group_panels(
+    plot_df: pd.DataFrame,
+    *,
+    y_col: str,
+    ylabel: str,
+    file_tag: str,
+    group_order: Sequence[str],
+    group_colors: Mapping[str, str],
+    save_folder: str,
+    split_by_uncaging_protocol: bool,
+    default_color: str = "0.35",
+) -> int:
+    """One comparison panel (and its pairwise table) per uncaging power and protocol.
+
+    Returns how many panels were written. Subsets with fewer than two groups present, and
+    powers with no finite value in ``y_col``, are skipped rather than drawn empty.
+    """
+    written = 0
+    sorted_powers = sorted(plot_df["uncaging_power_coherent_mW"].dropna().unique())
+    stat_subsets = protocol_stat_subsets(group_order, split_by_uncaging_protocol)
+    for each_power in sorted_powers:
+        for subset_suffix, subset_groups in stat_subsets:
+            power_df = plot_df[(plot_df["uncaging_power_coherent_mW"] == each_power)
+                               & plot_df["condition"].isin(subset_groups)]
+            if power_df.empty or y_col not in power_df.columns:
+                continue
+            if not power_df[y_col].notna().any():
+                continue
+            present_groups = [g for g in subset_groups if (power_df["condition"] == g).any()]
+            if len(present_groups) < 2:
+                continue
+
+            values_by_group = {
+                g: power_df.loc[power_df["condition"] == g, y_col].dropna().to_numpy(dtype=float)
+                for g in present_groups
+            }
+            # Every pair is tested, not just the first two: a three-group panel that
+            # brackets only groups 1 and 2 silently leaves out the comparison the third
+            # group was added for.
+            stats_df = pairwise_group_stats(values_by_group, present_groups)
+
+            # The protocol is identical within a subset, so it belongs in the title, not
+            # repeated in every tick label.
+            protocol_title = present_groups[0].split(PROTOCOL_SEP, 1)[1] if subset_suffix else ""
+            display_order = [g.split(PROTOCOL_SEP, 1)[0] if subset_suffix else g
+                             for g in present_groups]
+            rename = dict(zip(present_groups, display_order))
+            display_values = {rename[g]: v for g, v in values_by_group.items()}
+            display_colors = {rename[g]: group_colors.get(g, default_color)
+                              for g in present_groups}
+            display_stats = stats_df.copy()
+            if len(display_stats):
+                display_stats["group_a"] = display_stats["group_a"].map(rename)
+                display_stats["group_b"] = display_stats["group_b"].map(rename)
+
+            savepath = os.path.join(
+                save_folder,
+                f"panel_{file_tag}_swarmplot_combined_stats_{each_power:g}mW{subset_suffix}.png",
+            )
+            save_group_comparison_figure(
+                display_values, display_order, savepath,
+                stats=display_stats, colors=display_colors, ylabel=ylabel,
+                title=f"{each_power:g} mW" + (f", {protocol_title}" if protocol_title else ""),
+            )
+            out_stats = stats_df.copy()
+            out_stats.insert(0, "uncaging_power_coherent_mW", each_power)
+            stats_csv = os.path.splitext(savepath)[0] + ".csv"
+            out_stats.to_csv(stats_csv, index=False)
+            print(f"Saved combined stats swarmplot: {savepath}")
+            print(f"Saved stats table: {stats_csv} ({len(out_stats)} pairwise tests)")
+            written += 1
+    return written
+
+
+def drop_ignored_frame_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows the set viewer marked with ignore_frame (a badly shifted frame)."""
+    if df is None or not len(df) or "ignore_frame" not in df.columns:
+        return df
+    flag = pd.to_numeric(df["ignore_frame"], errors="coerce").fillna(0)
+    n = int((flag >= 1).sum())
+    if n:
+        print(f"Dropped {n} ignored frame row(s)")
+    return df.loc[flag < 1].reset_index(drop=True)
+
+
+def uncaging_pulses_applied(statedict: Mapping) -> bool:
+    """True when the uncaging grab header shows a real pulse (power, count, width > 0).
+
+    The acquisition script retries an uncaging grab whose settings were not applied
+    (Power=0, nPulses=0 in the header). When every retry fails, the set has no induction.
+    """
+    def positive(key: str) -> bool:
+        try:
+            return float(statedict.get(key) or 0) > 0
+        except (TypeError, ValueError):
+            return False
+
+    return all(positive(k) for k in ("State.Uncaging.Power", "State.Uncaging.nPulses",
+                                     "State.Uncaging.pulseWidth"))
+
+
+def drop_sets_without_uncaging(
+    combined_df: pd.DataFrame,
+    fulltimeseries_df: pd.DataFrame,
+    statedict_by_file: Mapping[str, Mapping],
+) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+    """Drop every set whose 'unc' grab delivered no pulse, from both tables.
+
+    Returns the filtered tables and the uncaging files that caused a drop.
+    combined_df identifies a set by (group, nth_set_label); fulltimeseries_df by
+    (group, set_label).
+    """
+    bad_files = [f for f, sd in statedict_by_file.items() if not uncaging_pulses_applied(sd)]
+    if not bad_files:
+        return combined_df, fulltimeseries_df, []
+    keys = set()
+    for f in bad_files:
+        rows = combined_df[combined_df["file_path"] == f]
+        for g, s in rows[["group", "nth_set_label"]].drop_duplicates().itertuples(index=False):
+            keys.add((g, float(s)))
+    for f in bad_files:
+        print(f"Excluded a set without uncaging (no pulse in header): {f}")
+
+    def keep(df: pd.DataFrame, set_col: str) -> pd.DataFrame:
+        if df is None or not len(df) or set_col not in df.columns or "group" not in df.columns:
+            return df
+        set_vals = pd.to_numeric(df[set_col], errors="coerce").astype(float)
+        drop = pd.Series([(g, s) in keys for g, s in zip(df["group"], set_vals)], index=df.index)
+        return df.loc[~drop].reset_index(drop=True)
+
+    return keep(combined_df, "nth_set_label"), keep(fulltimeseries_df, "set_label"), bad_files
+
+
 def prepare_ltp_group_tables(cfg: LTPGroupAnalysisConfig) -> tuple[pd.DataFrame, pd.DataFrame, str]:
     """Load combined RESPAN tables, group by filename prefix, and filter spines.
 
@@ -1439,6 +1819,7 @@ def prepare_ltp_group_tables(cfg: LTPGroupAnalysisConfig) -> tuple[pd.DataFrame,
     BINNED_TIME_XLIM_MAX = cfg.binned_time_xlim_max
     BIN_TIME_THRESHOLD_SEC = cfg.bin_time_threshold_sec
     BIN_PERCENT_MEDIAN = cfg.bin_percent_median
+    TIME_BIN_SEC = cfg.time_bin_sec
     powermeter_folder = cfg.powermeter_folder
     from_Thorlab_to_coherent_factor = cfg.from_thorlab_to_coherent_factor
     ROI_name_list = list(cfg.roi_name_list)
@@ -1453,7 +1834,7 @@ def prepare_ltp_group_tables(cfg: LTPGroupAnalysisConfig) -> tuple[pd.DataFrame,
 
 
     combined_df = pd.read_pickle(df_save_path_1)
-    fulltimeseries_df = pd.read_csv(out_csv_path)
+    fulltimeseries_df = drop_ignored_frame_rows(pd.read_csv(out_csv_path))
 
     # normalize the intensity by dividing the intensity by the number of summed frames
 
@@ -1496,6 +1877,16 @@ def prepare_ltp_group_tables(cfg: LTPGroupAnalysisConfig) -> tuple[pd.DataFrame,
             statedict,
             zero_frame_index,
         )
+
+    # A set whose uncaging retries all failed (Power=0, nPulses=0) had no induction.
+    combined_df, fulltimeseries_df, no_pulse_files = drop_sets_without_uncaging(
+        combined_df, fulltimeseries_df, statedict_by_file)
+    if no_pulse_files:
+        for f in no_pulse_files:
+            statedict_by_file.pop(f, None)
+            unc_pulse_times_by_file.pop(f, None)
+            unc_protocol_by_file.pop(f, None)
+        unc_df = combined_df[combined_df['phase'] == 'unc']
 
     print("uncaging power in combined_df:")
     print(combined_df["uncaging_power"].unique())
@@ -1540,7 +1931,10 @@ def prepare_ltp_group_tables(cfg: LTPGroupAnalysisConfig) -> tuple[pd.DataFrame,
     }
 
     power_percent_to_coherent_mW_dict = {
-        int(p): round(float(power_slope * p + power_intercept) * from_Thorlab_to_coherent_factor, 1)
+        int(p): round_uncaging_power_mw(
+            float(power_slope * p + power_intercept) * from_Thorlab_to_coherent_factor,
+            cfg.uncaging_power_decimals,
+        )
         for p in list_of_uncaging_power
     }
 
@@ -1796,7 +2190,9 @@ def prepare_ltp_group_tables(cfg: LTPGroupAnalysisConfig) -> tuple[pd.DataFrame,
     analysis_census.loc[analysis_census["group_set_id"].isin(lifetime_ids)
                         & analysis_census["analysis_status"].eq("included"),
                         "analysis_status"] = "rejected_delta_lifetime"
-    fulltimeseries_df = assign_binned_min_everymin(fulltimeseries_df, time_threshold=BIN_TIME_THRESHOLD_SEC, bin_percent_median=BIN_PERCENT_MEDIAN)
+    fulltimeseries_df = assign_binned_min_everymin(
+        fulltimeseries_df, time_threshold=BIN_TIME_THRESHOLD_SEC,
+        bin_percent_median=BIN_PERCENT_MEDIAN, bin_sec_override=TIME_BIN_SEC)
     fulltimeseries_df = pin_last_pre_at_uncaging(fulltimeseries_df)
     summary_csv = os.path.join(save_folder, "summary_df.csv")
     summary_df.to_csv(summary_csv, index=False)
@@ -2262,159 +2658,43 @@ def run_ltp_group_analysis(cfg: LTPGroupAnalysisConfig) -> str:
         )
 
 
-    # %% combined paper-style swarmplot (all groups in one figure + mean difference test)
-    y_col = signal_summary_y
-    ylabel = signal_ylabel
+    # %% combined paper-style swarmplot (all groups in one figure + all pairwise tests)
+    #: Summary columns drawn as a combined panel: the plotted signal, plus the GCaMP
+    #: transient of the uncaged spine, so the calcium the stimulus evoked can be read
+    #: next to the structural change it produced.
+    combined_panel_columns = [(signal_summary_y, signal_ylabel, signal)]
+    if ("transient_Spine_Ch1_intensity" in summary_df.columns
+            and summary_df["transient_Spine_Ch1_intensity"].notna().any()):
+        combined_panel_columns.append(
+            ("transient_Spine_Ch1_intensity", r"Spine GCaMP F/F$_0$", "GCaMP_transient_Spine"))
     combined_rows = []
     group_order = []
+    group_colors: dict[str, str] = {}
     for each_header_name, each_condition in build_condition_group_specs(summary_df, CONDITION_PREFIX_ORDER):
         each_header_summary_df = summary_df[summary_df["condition"] == each_condition]
         if each_header_summary_df.empty:
             continue
         group_order.append(each_header_name)
+        group_colors[each_header_name] = condition_mean_colors.get(
+            each_condition, MEAN_SEM_MEAN_COLOR)
         tmp = each_header_summary_df.copy()
         tmp["condition"] = each_header_name
         combined_rows.append(tmp)
 
     if len(combined_rows) >= 2:
         plot_df = pd.concat(combined_rows, ignore_index=True)
-        sorted_powers = sorted(plot_df["uncaging_power_coherent_mW"].dropna().unique())
-        stat_subsets = protocol_stat_subsets(group_order, cfg.split_by_uncaging_protocol)
-        for each_power, (subset_suffix, subset_groups) in [(p, sg) for p in sorted_powers for sg in stat_subsets]:
-            power_df = plot_df[(plot_df["uncaging_power_coherent_mW"] == each_power)
-                               & plot_df["condition"].isin(subset_groups)].copy()
-            if power_df.empty:
-                continue
-
-            present_groups = [g for g in subset_groups if (power_df["condition"] == g).any()]
-            if len(present_groups) < 2:
-                continue
-
-            fig, ax = plt.subplots(figsize=(2.6, 3.4), dpi=300)
-            rng = np.random.default_rng(0)
-            x_positions = {g: i for i, g in enumerate(present_groups)}
-            means = []
-            sems = []
-            ns = []
-            group_values = {}
-
-            for g in present_groups:
-                vals = power_df.loc[power_df["condition"] == g, y_col].dropna().to_numpy(dtype=float)
-                group_values[g] = vals
-                n = len(vals)
-                ns.append(n)
-                mean = float(np.mean(vals)) if n else np.nan
-                sem = float(scipy_stats.sem(vals)) if n > 1 else 0.0
-                means.append(mean)
-                sems.append(sem)
-                x = np.full(n, x_positions[g], dtype=float)
-                x = x + rng.uniform(-0.08, 0.08, size=n)
-                ax.scatter(
-                    x,
-                    vals,
-                    s=22,
-                    c="0.35",
-                    edgecolors="black",
-                    linewidths=0.4,
-                    zorder=2,
-                    alpha=0.9,
-                )
-
-            for i, g in enumerate(present_groups):
-                ax.errorbar(
-                    i,
-                    means[i],
-                    yerr=sems[i],
-                    fmt="o",
-                    color="black",
-                    ecolor="black",
-                    elinewidth=1.1,
-                    capsize=3.5,
-                    capthick=1.1,
-                    markersize=5.5,
-                    zorder=4,
-                )
-
-            # Primary test: Welch's t-test on means (unequal variance). Also report Mann-Whitney.
-            g0, g1 = present_groups[0], present_groups[1]
-            v0, v1 = group_values[g0], group_values[g1]
-            welch = ttest_ind(v0, v1, equal_var=False, nan_policy="omit")
-            mw = scipy_stats.mannwhitneyu(v0, v1, alternative="two-sided")
-            star = p_to_stars(float(welch.pvalue))
-
-            y_max = float(np.nanmax(power_df[y_col].to_numpy(dtype=float)))
-            y_min = float(np.nanmin(power_df[y_col].to_numpy(dtype=float)))
-            y_span = max(y_max - y_min, 0.2 if signal == "intensity" else 0.02)
-            bracket_y = y_max + 0.12 * y_span
-            bracket_h = 0.05 * y_span
-            add_significance_bracket(ax, 0, 1, bracket_y, bracket_h, star)
-
-            ax.axhline(0.0, color="0.6", lw=0.7, ls="--", zorder=1)
-            ax.set_xlim(-0.55, len(present_groups) - 0.45)
-            ax.set_ylim(y_min - 0.12 * y_span, bracket_y + 0.22 * y_span)
-            ax.set_xticks(range(len(present_groups)))
-            ax.set_xticklabels(
-                [f"{g.split(PROTOCOL_SEP, 1)[0] if subset_suffix else g}\n(n={n})"
-                 for g, n in zip(present_groups, ns)],
-                fontsize=8,
+        for panel_y, panel_ylabel, panel_tag in combined_panel_columns:
+            save_combined_group_panels(
+                plot_df,
+                y_col=panel_y,
+                ylabel=panel_ylabel,
+                file_tag=panel_tag,
+                group_order=group_order,
+                group_colors=group_colors,
+                save_folder=save_folder,
+                split_by_uncaging_protocol=cfg.split_by_uncaging_protocol,
+                default_color=MEAN_SEM_MEAN_COLOR,
             )
-            ax.set_ylabel(ylabel, fontsize=10)
-            ax.set_xlabel("")
-            protocol_title = present_groups[0].split(PROTOCOL_SEP, 1)[1] if subset_suffix else ""
-            ax.set_title(f"{each_power:g} mW" + (f"\n{protocol_title}" if protocol_title else ""), fontsize=10)
-            ax.spines["top"].set_visible(False)
-            ax.spines["right"].set_visible(False)
-            ax.tick_params(axis="both", width=0.8, length=3)
-
-            stats_txt = (
-                f"Welch t-test: p={welch.pvalue:.3g}\n"
-                f"Mann-Whitney: p={mw.pvalue:.3g}\n"
-                f"mean±SEM: {means[0]:.2f}±{sems[0]:.2f} vs {means[1]:.2f}±{sems[1]:.2f}"
-            )
-            ax.text(
-                0.02,
-                0.98,
-                stats_txt,
-                transform=ax.transAxes,
-                ha="left",
-                va="top",
-                fontsize=7,
-                color="0.2",
-            )
-
-            fig.tight_layout()
-            savepath = os.path.join(
-                save_folder,
-                f"panel_{signal}_swarmplot_combined_stats_{each_power:g}mW{subset_suffix}.png",
-            )
-            plt.savefig(savepath, dpi=300, bbox_inches="tight", facecolor="white")
-            stats_csv = os.path.join(
-                save_folder,
-                f"panel_{signal}_swarmplot_combined_stats_{each_power:g}mW{subset_suffix}.csv",
-            )
-            pd.DataFrame(
-                [
-                    {
-                        "uncaging_power_coherent_mW": each_power,
-                        "group_a": g0,
-                        "group_b": g1,
-                        "n_a": len(v0),
-                        "n_b": len(v1),
-                        "mean_a": means[0],
-                        "sem_a": sems[0],
-                        "mean_b": means[1],
-                        "sem_b": sems[1],
-                        "welch_t": float(welch.statistic),
-                        "welch_p": float(welch.pvalue),
-                        "mannwhitney_u": float(mw.statistic),
-                        "mannwhitney_p": float(mw.pvalue),
-                        "stars_welch": star,
-                    }
-                ]
-            ).to_csv(stats_csv, index=False)
-            print(f"Saved combined stats swarmplot: {savepath}")
-            print(f"Saved stats table: {stats_csv}")
-            plt.show()
     elif len(combined_rows) == 1:
         print("Only one group present; skip combined stats swarmplot.")
 

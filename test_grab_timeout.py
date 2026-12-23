@@ -14,6 +14,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from controlflimage_threading import (  # noqa: E402
+    grab_wait_lead_sec,
     poll_until_grab_stops,
     release_stuck_grab,
     resolve_grab_timeout_sec,
@@ -76,6 +77,29 @@ def test_still_grabbing_past_the_old_50s_loop_is_a_timeout() -> None:
         "PASS a grab still running at 90 s is a timeout "
         f"({polls['n']} polls, past the old {old_loop_polls})"
     )
+
+
+def test_short_grab_is_not_held_for_the_expected_duration() -> None:
+    """A 6 s grab used to wait out expected_grab_duration_sec=15 before polling."""
+    assert grab_wait_lead_sec(15) == 0.0
+    assert grab_wait_lead_sec(10) == 0.0
+    clock = Clock()
+    # Grab ends at t=6. With no lead, the first poll sees it after one 0.5 s step
+    # only if the first answer is still grabbing. Here the first poll is already done.
+    answers = iter([0])
+    ok, reason = poll_until_grab_stops(
+        lambda: next(answers),
+        timeout_sec=300,
+        sleep_every_sec=0.5,
+        clock=clock,
+        sleep_fn=clock.sleep,
+        on_timeout=lambda _elapsed: None,
+    )
+    assert ok is True and reason == "done"
+    assert clock.t == 0.0
+    old_lead = 15.0
+    assert old_lead - 6.0 == 9.0
+    print("PASS a finished grab is noticed immediately, not after the 15 s hint")
 
 
 def test_grab_that_stops_is_success_without_timeout() -> None:
@@ -177,6 +201,7 @@ def test_missing_output_file_is_not_ready() -> None:
 
 
 if __name__ == "__main__":
+    test_short_grab_is_not_held_for_the_expected_duration()
     test_timeout_is_300s_even_for_a_short_expected_duration()
     test_still_grabbing_past_the_old_50s_loop_is_a_timeout()
     test_grab_that_stops_is_success_without_timeout()

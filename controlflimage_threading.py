@@ -25,6 +25,7 @@ from tkinter_textinfowindow import TextWindow
 from utility.send_notification import read_slack_webhook_url, send_slack_notification
 from FLIMageAlignment import flim_files_to_nparray,Align_4d_array,Align_3d_array,get_xyz_pixel_um,single_plane_align_with3dstack_flimfile, get_flimfile_list
 from FLIM_pipeClient import FLIM_Com,FLIM_message_received
+from flim_header_check import grab_matches_reference
 from find_close_remotecontrol import close_remote_control, window_exists_startswith
 from find_yes_overwrite_warning import close_overwrite_warning
 from find_motor_connection_error import close_motor_connection_error
@@ -248,6 +249,23 @@ GRAB_TIMEOUT_CAP_SEC = 300.0
 GRAB_QUERY_ERROR_LIMIT = 5
 
 
+def grab_wait_lead_sec(expected_grab_duration_sec: float) -> float:
+    """Seconds to sleep before the first IsGrabbing poll.
+
+    The old lead slept the whole expected duration first. A grab that finished
+    earlier then sat idle until that sleep ended, which is the pause after the
+    image is already done. Poll immediately instead.
+
+    Args:
+        expected_grab_duration_sec: hint only. Not a delay.
+
+    Returns:
+        Always 0.
+    """
+    del expected_grab_duration_sec
+    return 0.0
+
+
 def resolve_grab_timeout_sec(expected_grab_duration_sec: float) -> float:
     """Wall-clock limit for one grab.
 
@@ -372,6 +390,20 @@ def wait_until_path_exists(
         sleep_fn(0.2)
 
 
+def z_after_stack_should_return(z_before, z_after, tol_um=1.5):
+    """Z to command when a finished stack is still far from its pre-grab Z.
+
+    Returns None when the stage is already within ``tol_um`` (or a value is missing).
+    A leftover ASI TTL step is several micrometers in one direction. Real sample
+    drift is left for the image alignment that runs after this check.
+    """
+    if z_before is None or z_after is None:
+        return None
+    if abs(float(z_after) - float(z_before)) <= float(tol_um):
+        return None
+    return float(z_before)
+
+
 class Control_flimage():
 
     def __init__(self,ini_path=r'DirectionSetting.ini',
@@ -424,6 +456,14 @@ class Control_flimage():
         self.ch=0
         self.expected_grab_duration_sec = 2
         self.wait_before_sending_unc_pos_sec = 2
+        # Check each grab's header layout against the first file before aligning.
+        self.check_grab_layout = True
+        self.last_grab_layout_error = ""
+        # Optional callable(flim_path) -> bool, False when the grab has no photon
+        # signal (PMT dropout; see ongoing/ASIcontroller/pmt_guard.py). None = off.
+        self.grab_signal_check = None
+        self.last_grab_signal_lost = False
+        self.last_grab_flim_path = None
 
         FOVres = self.get_val_sendCommand('State.Acq.FOV_default')
         self.FOV_default= [float(val) for val in FOVres.strip('][').split(', ')] 
@@ -551,6 +591,29 @@ class Control_flimage():
         self.dend_intercept = dend_intercept
         
 
+    def undo_lowmag_stack_z_overshoot(self, z_before_um, tol_um=1.5):
+        """Move Z back when a TTL lowmag stack did not return to its start Z.
+
+        Image alignment runs after this and is what should correct real drift.
+        Returns True when a corrective move was sent.
+        """
+        if z_before_um is None:
+            return False
+        pos = self.get_position(n_samples=1)
+        if pos is None or pos[0] is None or pos[2] is None:
+            return False
+        target = z_after_stack_should_return(z_before_um, pos[2], tol_um)
+        if target is None:
+            return False
+        x, y, z = pos
+        print(
+            f"Lowmag stack left Z at {z:.2f} um "
+            f"({z - float(z_before_um):+.2f} um from before the grab). "
+            f"Moving back to {target:.2f} um."
+        )
+        self.go_to_absolute_pos_motor_checkstate(x, y, target, fast=True)
+        return True
+
     def get_position(self, n_samples=5, sample_interval_sec=0.05):
         """
         Read motor XYZ via GetCurrentPosition.
@@ -607,9 +670,14 @@ class Control_flimage():
 
     def go_to_relative_pos_motor_checkstate(self, sq_err_thre = 1, 
                                             first_wait_sec = 0.25, 
-                                            iter_wait_sec = 0.25):
-        
-        x,y,z=self.get_position()
+                                            iter_wait_sec = 0.25,
+                                            fast=False):
+        """Move by relative_zyx_um. fast=True trusts blocking SetMotorPosition."""
+        n_samples = 1 if fast else 5
+        if fast:
+            first_wait_sec = 0.0
+            iter_wait_sec = 0.0
+        x,y,z=self.get_position(n_samples=n_samples)
 
         dest_x = x - self.directionMotorX * self.relative_zyx_um[2]
         dest_y = y - self.directionMotorY * self.relative_zyx_um[1]
@@ -620,13 +688,14 @@ class Control_flimage():
                 
         print(f"print SetMotorPosition,{x_str},{y_str},{z_str}")
         self.flim.sendCommand(f"SetMotorPosition,{x_str},{y_str},{z_str}")
-        sleep(first_wait_sec)
+        if first_wait_sec > 0:
+            sleep(first_wait_sec)
         
         dest_xyz = np.array([dest_x, dest_y, dest_z])
         recurrent_error_count = 0
-        for i in range(60):
+        for i in range(2 if fast else 60):
             try:
-                currentpos_num2=np.array(self.get_position())
+                currentpos_num2=np.array(self.get_position(n_samples=n_samples))
             except:
                 recurrent_error_count += 1
                 if recurrent_error_count > 10:
@@ -1040,8 +1109,10 @@ class Control_flimage():
                                          max_waiting_sec=None,
                                          expected_flim_path=None):
         self.flim_connect_check()
+        self.last_grab_signal_lost = False
         if expected_flim_path is None:
             expected_flim_path = self._next_flim_path()
+        self.last_grab_flim_path = expected_flim_path
         self.flim.sendCommand('StartGrab')
         if overwrite_warning_click_yes:
             print("click yes in overwrite warning")
@@ -1054,6 +1125,7 @@ class Control_flimage():
         )
         if success:
             print("Acquisition successful")
+            self._check_grab_signal(expected_flim_path)
         else:
             if return_failure:
                 return False
@@ -1066,6 +1138,16 @@ class Control_flimage():
                 expected_flim_path=expected_flim_path,
             )
             
+
+    def _check_grab_signal(self, flim_path) -> None:
+        """Set last_grab_signal_lost from grab_signal_check (no-op when it is None)."""
+        check = getattr(self, "grab_signal_check", None)
+        if check is None or not flim_path or not os.path.isfile(flim_path):
+            return
+        try:
+            self.last_grab_signal_lost = not check(flim_path)
+        except Exception as exc:
+            print("Grab signal check failed:", repr(exc), flush=True)
 
     def acquisition_include_connect_wait_short(self,sleep_every_sec=0.1):
         self.acquisition_include_connect_wait(sleep_every_sec=sleep_every_sec,
@@ -1141,9 +1223,8 @@ class Control_flimage():
         def clock() -> float:
             return monotonic() - origin
 
-        lead = min(
-            max(0.0, float(getattr(self, "expected_grab_duration_sec", 0) or 0)),
-            max_waiting_sec,
+        lead = grab_wait_lead_sec(
+            getattr(self, "expected_grab_duration_sec", 0) or 0
         )
         if lead > 0:
             sleep(lead)
@@ -1877,13 +1958,40 @@ class Control_flimage():
                 else:
                     self.flim.sendCommand('SetCenter')
 
-            self.flimlist=glob.glob(os.path.join(self.folder,f"{self.NameStem}*.flim"))            
+            if getattr(self, "last_grab_signal_lost", False):
+                # No photons (PMT dropout): aligning this file would move the stage
+                # or the uncaging point to a wrong place. The caller retries.
+                print("Grab has no photon signal; alignment skipped.", flush=True)
+                if return_failure:
+                    return False
+                continue
+
+            self.flimlist=glob.glob(os.path.join(self.folder,f"{self.NameStem}*.flim"))
 
             need_post_grab_align = (
                 self.track_uncaging
                 or self.drift_control
                 or plot_drift
             )
+            if len(self.flimlist)>1 and need_post_grab_align and getattr(self, "check_grab_layout", True):
+                # Header-only check: a grab made with other settings (e.g. uncaging
+                # timelapse settings on a z-stack) cannot be aligned to the reference.
+                grabbed_path = os.path.join(self.folder, self.childname)
+                if not os.path.isfile(grabbed_path):
+                    grabbed_path = self.flimlist[-1]
+                layout_ok, layout_reason = grab_matches_reference(
+                    self.flimlist[0], grabbed_path
+                )
+                if not layout_ok:
+                    print(
+                        "Grabbed file layout differs from the reference; "
+                        f"alignment skipped: {grabbed_path} ({layout_reason})",
+                        flush=True,
+                    )
+                    self.last_grab_layout_error = layout_reason
+                    if return_failure:
+                        return False
+                    continue
             if len(self.flimlist)>1 and need_post_grab_align:
                 self.align_two_flimfile()
                 self.flim_connect_check()

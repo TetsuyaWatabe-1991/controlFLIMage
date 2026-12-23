@@ -13,6 +13,7 @@ from pathlib import Path
 
 from respan_runner.bootstrap import ensure_respan_syspath
 from respan_runner.export_z_overlays import export_z_overlays
+from respan_runner.run_dir_reset import release_logger_handlers, remove_tree
 from respan_runner.paths import (
     clean_launcher_path,
     conda_root,
@@ -139,7 +140,7 @@ def _configure_settings(settings, *, nnunet_fold: str | int = "all") -> None:
 def _build_logger(run_dir: Path, name: str) -> logging.Logger:
     logger = logging.getLogger(name)
     logger.setLevel(logging.DEBUG)
-    logger.handlers.clear()
+    release_logger_handlers(logger)
 
     log_path = run_dir / f"RESPAN_Log_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log"
     formatter = logging.Formatter("%(message)s")
@@ -163,7 +164,7 @@ def _setup_run_folder(
     run_dir = run_parent / _run_subfolder_name(tiff_path)
     if run_dir.exists():
         if rerun:
-            shutil.rmtree(run_dir)
+            remove_tree(run_dir)
         else:
             return run_dir
 
